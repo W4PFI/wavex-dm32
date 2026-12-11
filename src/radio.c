@@ -914,7 +914,7 @@ int radio_ptt(int down)
 		txing = 1; tx_ms = 0; rv.tx = 1; rv.rx = 0; changed = 1;
 		return 1;
 	}
-	if (digital_now() == 6) {			// YSF DN: AMBE+2 voice, the physical layer (narrow, 1350 Hz)
+	if (digital_now() == 6) {			// YSF DN: AMBE+2 voice, the physical layer (C4FM wide, outer dev 2700 Hz)
 		if (!codec_ready()) { why = "No voice codec installed"; return 0; }
 		if (!saved.call[0]) { why = "Set your callsign (APRS app)"; return 0; }
 		voice_stop();
@@ -922,7 +922,7 @@ int radio_ptt(int down)
 		for (int i = 0; i < 10 && saved.call[i]; i++) c.call[i] = saved.call[i];
 		c.dgid = ysf.dgid;
 		ysftx_start(&c);
-		if (!phy_tx_begin(hz, power_now(), 1350, 0x5F, ysftx_chunk, ysftx_pcm)) {
+		if (!phy_tx_begin(hz, power_now(), 2700, 0x5F, ysftx_chunk, ysftx_pcm)) {
 			why = rf.section == '-' ? "Radio chip not locked" : tx_policy() == 1 ? "Listen-only install" : "Out of TX band";
 			tune();
 			return 0;
