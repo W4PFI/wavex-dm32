@@ -1318,7 +1318,7 @@ int radio_ysf_wx(int cmd, uint32_t room)
 	for (int i = 0; i < 10 && saved.call[i]; i++) c.call[i] = saved.call[i];
 	c.dgid = ysf.dgid;
 	ysftx_wx(&c, unit);
-	if (!phy_tx_begin(radio_tx_hz(), power_now(), 1350, 0x5F, ysftx_chunk, ysftx_pcm)) { why = tx_policy() == 1 ? "Listen-only install" : "Out of TX band"; tune(); return 0; }
+	if (!phy_tx_begin(radio_tx_hz(), power_now(), 2700, 0x5F, ysftx_chunk, ysftx_pcm)) { why = tx_policy() == 1 ? "Listen-only install" : "Out of TX band"; tune(); return 0; }
 	nx_tx = 4;				// the burst only: it ends by itself
 	txing = 1; tx_ms = 0; rv.tx = 1; rv.rx = 0; changed = 1;
 	return 1;
