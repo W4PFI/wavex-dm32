@@ -31,7 +31,7 @@ static void place(const uint8_t *cv, int pairs, int rows, uint8_t *out)
 static int ft_now = 7;			// frames in the cycle less one: 7 for voice, 1 for a WIRES-X request
 static void fich(int fi, int fn, int dt, uint8_t out[25])
 {
-	uint8_t f[6] = { (uint8_t)(fi << 6 | 2 << 4), (uint8_t)(fn << 3 | ft_now), (uint8_t)(1 << 6 | dt), (uint8_t)(c.dgid & 0x7F), 0, 0 };	// CS 2, CM group; FT 7; narrow
+	uint8_t f[6] = { (uint8_t)(fi << 6 | 2 << 4), (uint8_t)(fn << 3 | ft_now), (uint8_t)(dt), (uint8_t)(c.dgid & 0x7F), 0, 0 };	// CS 2, CM group; FT 7; DEV 0 (wide)
 	uint16_t r = crc16(f, 4); f[4] = (uint8_t)(r >> 8); f[5] = (uint8_t)r;
 	uint32_t b[4] = { (uint32_t)(f[0] << 4 | f[1] >> 4), (uint32_t)((f[1] & 15) << 8 | f[2]), (uint32_t)(f[3] << 4 | f[4] >> 4), (uint32_t)((f[4] & 15) << 8 | f[5]) };
 	uint8_t in[13] = { 0 };
@@ -74,6 +74,11 @@ static void push(const uint8_t *fr)
 	for (int k = 0; k < 480; k++) q[(q_head + (uint32_t)k) % QN] = (uint8_t)((fr[k >> 2] >> (6 - 2 * (k & 3))) & 3);
 	q_head += 480;
 	ysftx_stats.frames++;
+}
+static void preamble(void)	// 240 symbols, alternating -3 +3: the lead-in tone a commercial radio sends so the far end locks before the header
+{
+	for (int k = 0; k < 240; k++) q[(q_head + (uint32_t)k) % QN] = (uint8_t)(k & 1 ? 1 : 3);	// code 1 = +3, code 3 = -3
+	q_head += 240;
 }
 static const uint8_t sync[5] = { 0xD4, 0x71, 0xC9, 0x63, 0x4D };
 static void csd(char *o, const char *s) { int n = 0; while (s[n] && n < 10) { o[n] = s[n]; n++; } while (n < 10) o[n++] = ' '; }
@@ -125,6 +130,7 @@ void ysftx_start(const ysftx_cfg_t *cfg)
 	q_head = q_tail = q_last = 0; f_head = f_tail = 0; p_head = p_tail = 0;
 	memset(&ysftx_stats, 0, sizeof ysftx_stats);
 	fn = 0; state = 0; want_end = 0;
+	preamble();			// lead-in tone so the far end locks before the header (no "late entry")
 	head_or_term(0);
 }
 void ysftx_stop(void) { want_end = 1; }
