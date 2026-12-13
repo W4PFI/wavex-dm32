@@ -246,40 +246,160 @@ static void dtmf_key(int k)
 	dtmf_draw(1);
 }
 
-// ---- WIRES-X: search the node, connect to a room by its 5-digit ID, disconnect (YSF channel; the node answers) ----
-static uint32_t wx_room_in; static int wx_n; static uint32_t wx_seen;
+// ---- WIRES-X: poll a node (DX/Status, the DX key on a Yaesu radio), browse its room list, connect either to a room
+// picked from the list (its exact ID is echoed back, so a node code like an openSPOT profile works, not just a number)
+// or to a 5-digit ID typed in, and disconnect (YSF channel; the node answers over the air). Two views: node and list. ----
+static void multitap(char *s, int max, int k);		// shared multi-tap letter entry (defined later in wx11.inc)
+static void multitap_reset(void);			// clear multi-tap state so the next key starts a fresh character
+static uint32_t wx_room_in; static int wx_n; static uint32_t wx_seen, wx_list_seen;
+static int wx_view;			// 0 = node (status + manual connect), 1 = the room list, 2 = search-text entry
+static uint32_t wx_load_ms;		// time spent waiting for a list reply; past the timeout we say the node didn't answer
+static int wx_timedout;			// 1 once we have given up waiting (some nodes, e.g. an openSPOT, never answer ALL)
+static int wx_fetching;			// 1 while a P2 "more" page is on its way (cleared when it lands or times out)
+static uint32_t wx_fetch_ms;		// how long that page has been awaited
+static char wx_search[17];		// the room-name search string being typed / last searched
+static int wx_list_search;		// 1 if the current list is search results (so "more" pages the search, not the full list)
+static uint32_t wx_req_seq;		// ysf.wx_list_seq captured when a request went out; a reply advancing it means the node answered
+static int wx_connecting;		// 1 after a connect request: show "Connecting..." until the node reports Linked, we re-poll, or it times out
+static uint32_t wx_conn_ms, wx_conn_seq;	// how long that connect has been in flight, and ysf.wx_seq when it went out (so the result is a NEW status)
+static int wx_conn_polled;		// 1 once we have re-polled the node's status during a pending connect (one extra DX, to learn the outcome)
+static int wx_more(void) { return ysf.wx_nrooms < ysf.wx_total && ysf.wx_nrooms < WX_MAXROOMS; }	// another page to fetch
+static int wx_request_list(void)	// ask the node for the room list from the top (a fresh browse, or a retry if a reply was lost)
+{
+	ysf_wx_list_reset();
+	if (!radio_ysf_wx(4, 1)) { toast(radio_tx_why()); return 0; }
+	lst_i = lst_top = 0; wx_load_ms = 0; wx_timedout = 0; wx_list_search = 0; wx_req_seq = ysf.wx_list_seq; toast("Loading rooms...");
+	return 1;
+}
+static int wx_run_search(uint32_t start)	// search by name; start 1 is a fresh search (clears the list), higher pages it
+{
+	if (start <= 1) { ysf_wx_list_reset(); lst_i = lst_top = 0; }
+	if (!radio_ysf_wx_search(wx_search, start)) { toast(radio_tx_why()); return 0; }
+	wx_load_ms = 0; wx_timedout = 0; wx_list_search = 1; wx_req_seq = ysf.wx_list_seq;
+	return 1;
+}
+static void wx_room_row(int i, char *a, char *b)	// a room: its name (or ID) on the left, the ID (with a node count if any) right
+{
+	wx_room_t *r = &ysf.wx_rooms[i];
+	put_s(a, r->name[0] ? r->name : r->id);
+	char *p = b;
+	if (r->count) { p = put_u(p, r->count, 1, ' '); p = put_s(p, "  "); }	// connected-node count; a node that doesn't report it (openSPOT) sends 0
+	put_s(p, r->id);
+}
+static void wx_list_draw(int full)
+{
+	if (!ysf.wx_nrooms) {		// waiting for the node's reply (a taller list card paints over this one once it lands)
+		if (full) app_title("WIRES-X rooms");
+		gfx_round(6, LIST_Y, 208, LROW_H, 14, C_CARD, C_BG);
+		// A reply that advanced wx_list_seq but brought no rooms is a genuine empty result, not a lost reply: say so plainly
+		// and don't let the timeout repaint it as "no reply". The orange timeout is reserved for a node that never answered.
+		const char *msg; uint16_t col = C_DIM;
+		if (ysf.wx_list_seq != wx_req_seq) msg = wx_list_search ? "No rooms match" : "No rooms listed";
+		else if (wx_timedout) { msg = "No reply from node"; col = C_ORANGE; }
+		else msg = "Loading rooms...";
+		gfx_text_c(&f_small, SAFE_W / 2, LIST_Y + 14, msg, col, C_CARD);
+		gfx_text_c(&f_tiny, SAFE_W / 2, LIST_Y + LROWS * LROW_H + 8, "OK: retry   Back: node", C_DIM, C_BG);
+	} else {
+		char hint[48];
+		if (wx_fetching) put_s(hint, "Loading more rooms...");	// a P2 page is still on its way
+		else { char *p = put_s(hint, "OK: connect   "); put_s(p, wx_more() ? "P2: more   Back: node" : "Back: node"); }
+		char title[32]; uint16_t tot = ysf.wx_total < ysf.wx_nrooms ? ysf.wx_nrooms : ysf.wx_total;	// what the node says it has in all
+		char *q = put_s(title, "Rooms  "); q = put_u(q, ysf.wx_nrooms, 1, ' '); q = put_s(q, " of "); q = put_u(q, tot, 1, ' ');
+		if (tot >= 999) put_s(q, "+");		// the node clamps its grand total at 999, i.e. "that many or more"
+		list_set(ysf.wx_nrooms, lst_i < ysf.wx_nrooms ? lst_i : 0, wx_room_row);
+		list_draw(title, hint);
+	}
+	wx_seen = ysf.wx_seq; wx_list_seen = ysf.wx_list_seq;
+}
 static void wiresx_draw(int full)
 {
 	char t[80], *p;
-	if (full) { app_title("WIRES-X"); gfx_text_c(&f_tiny, SAFE_W / 2, 262, "OK: search   0-9 + #: connect   *: off", C_DIM, C_BG); gfx_text_c(&f_tiny, SAFE_W / 2, 278, "On a YSF channel (Mode: YSF)", C_DIM, C_BG); }
+	if (wx_view == 1) { wx_list_draw(full); return; }
+	if (wx_view == 2) {		// typing a room-name search
+		if (full) { app_title("Search rooms"); gfx_text_c(&f_tiny, SAFE_W / 2, 262, "0-9: letters   #: delete", C_DIM, C_BG); gfx_text_c(&f_tiny, SAFE_W / 2, 278, "OK: search   Back: cancel", C_DIM, C_BG); }
+		gfx_round(CARD_X, 90, CARD_W, 74, 14, C_CARD, C_BG);
+		gfx_text(&f_tiny, 14, 96, "NAME CONTAINS", C_DIM, C_CARD);
+		p = put_s(t, wx_search); put_s(p, "_");
+		gfx_text_c(gfx_text_w(&f_med, t) <= CARD_W - 16 ? &f_med : &f_small, SAFE_W / 2, 128, t, C_TEXT, C_CARD);
+		return;
+	}
+	if (full) { app_title("WIRES-X"); gfx_text_c(&f_tiny, SAFE_W / 2, 262, "OK: DX/Status   P1: rooms   P2: search", C_DIM, C_BG); gfx_text_c(&f_tiny, SAFE_W / 2, 278, "0-9 + #: connect   *: disconnect", C_DIM, C_BG); }
 	gfx_round(CARD_X, 52, CARD_W, 110, 14, C_CARD, C_BG);
 	gfx_text(&f_tiny, 14, 58, "NODE", C_DIM, C_CARD);
-	if (!ysf.wx_seq) gfx_text(&f_small, 14, 76, rv.mode == 6 ? "Not asked yet: OK searches" : "Switch to YSF first", C_DIM, C_CARD);
-	else {
-		p = put_u(t, ysf.wx_node_id, 5, '0'); p = put_s(p, "  "); put_s(p, ysf.wx_node);
+	if (ysf.wx_seq) {		// we have heard the node at least once: show its id and name
+		if (ysf.wx_node_id) { p = put_u(t, ysf.wx_node_id, 5, '0'); p = put_s(p, "  "); put_s(p, ysf.wx_node); }	// numeric node id + name
+		else put_s(t, ysf.wx_node);		// a node with a non-numeric id (openSPOT): just its name, not "00000"
 		text_fit(&f_med, 14, 74, t, C_TEXT, C_CARD, SAFE_W - 10);
+	}
+	if (wx_connecting) gfx_text(&f_small, 14, 102, "Connecting...", C_CYAN, C_CARD);	// a connect is in flight; the node's first ack is not yet the link result
+	else if (!ysf.wx_seq) {
+		if (rv.mode == 6) { gfx_text(&f_small, 14, 76, "No status yet.", C_DIM, C_CARD); gfx_text(&f_small, 14, 96, "Press OK to ask the node.", C_DIM, C_CARD); }
+		else gfx_text(&f_small, 14, 76, "Switch to YSF first", C_DIM, C_CARD);
+	}
+	else {
 		static const char *const st[4] = { "Offline", "Busy", "Not linked", "Linked" };
 		gfx_text(&f_small, 14, 102, st[ysf.wx_status & 3], ysf.wx_status == 3 ? C_GREEN : ysf.wx_status == 2 ? C_DIM : C_ORANGE, C_CARD);
-		if (ysf.wx_status == 3) { p = put_s(t, "Room "); p = put_u(p, ysf.wx_room, 5, '0'); p = put_s(p, "  "); put_s(p, ysf.wx_name); text_fit(&f_small, 14, 126, t, C_CYAN, C_CARD, SAFE_W - 10); }
+		if (ysf.wx_status == 3) {
+			p = put_s(t, "Room ");
+			if (ysf.wx_room) { p = put_u(p, ysf.wx_room, 5, '0'); p = put_s(p, "  "); }	// numeric room number, if any
+			put_s(p, ysf.wx_name);
+			text_fit(&f_small, 14, 126, t, C_CYAN, C_CARD, SAFE_W - 10);
+		}
 	}
 	gfx_round(CARD_X, 172, CARD_W, 74, 14, C_CARD, C_BG);
 	gfx_text(&f_tiny, 14, 178, "CONNECT TO ROOM", C_DIM, C_CARD);
 	if (wx_n) { p = put_u(t, wx_room_in, (int)wx_n, '0'); for (int i = wx_n; i < 5; i++) *p++ = '-'; *p = 0; }
 	else put_s(t, "-----");
 	gfx_text_c(&f_big, SAFE_W / 2, 200, t, wx_n ? C_TEXT : C_SEP, C_CARD);
-	wx_seen = ysf.wx_seq;
+	wx_seen = ysf.wx_seq; wx_list_seen = ysf.wx_list_seq;
 }
 static void wiresx_key(int k)
 {
+	if (wx_view == 2) {			// typing a room-name search
+		if (k >= K_0 && k <= K_9) { multitap(wx_search, 16, k); wiresx_draw(0); return; }
+		if (k == K_HASH) { int n = (int)strlen(wx_search); if (n) wx_search[n - 1] = 0; multitap_reset(); wiresx_draw(0); return; }	// delete; forget the last tap so re-pressing the same key appends
+		if (k == K_OK) {
+			if (!wx_search[0]) { toast("Type a few letters"); return; }
+			if (wx_run_search(1)) { wx_view = 1; toast("Searching..."); wiresx_draw(1); }
+			return;
+		}
+		return;
+	}
+	if (wx_view == 1) {			// the room list
+		if (k == K_OK) {
+			if (!ysf.wx_nrooms) { if (wx_list_search) { wx_run_search(1); } else wx_request_list(); wiresx_draw(1); return; }	// still loading / lost: try again
+			if (lst_i >= ysf.wx_nrooms) return;
+			if (!radio_ysf_wx_sel(ysf.wx_rooms[lst_i].id)) { toast(radio_tx_why()); return; }	// echo the node's own ID back
+			wx_connecting = 1; wx_conn_ms = 0; wx_conn_polled = 0; wx_conn_seq = ysf.wx_seq;
+			toast("Connecting..."); wx_view = 0; wx_n = 0; wx_room_in = 0; wiresx_draw(1); return;
+		}
+		if (k == K_P2) {		// fetch the next page, of either the full list or the current search
+			if (!wx_more()) toast("That's all of them");
+			else if (wx_list_search ? radio_ysf_wx_search(wx_search, ysf.wx_nrooms + 1u) : radio_ysf_wx(4, ysf.wx_nrooms + 1u)) { wx_fetching = 1; wx_fetch_ms = 0; wiresx_draw(0); }
+			else toast(radio_tx_why());
+			return;
+		}
+		if (list_key(k)) wx_list_draw(0);
+		return;
+	}
 	if (k >= K_0 && k <= K_9) { if (wx_n < 5) { wx_room_in = wx_room_in * 10 + (uint32_t)(k - K_0); wx_n++; } wiresx_draw(0); return; }
+	if (k == K_P1) { if (wx_request_list()) { wx_view = 1; wiresx_draw(1); } return; }	// browse the node's room list
+	if (k == K_P2) { wx_search[0] = 0; multitap_reset(); wx_view = 2; wiresx_draw(1); return; }	// search rooms by name (fresh multi-tap state)
 	int cmd = k == K_OK ? 1 : k == K_HASH ? 2 : k == K_STAR ? 3 : 0;
 	if (!cmd) return;
 	if (cmd == 2 && wx_n != 5) { toast("Type the 5-digit room ID"); return; }
 	if (!radio_ysf_wx(cmd, wx_room_in)) { toast(radio_tx_why()); return; }
-	toast(cmd == 1 ? "Searching the node..." : cmd == 2 ? "Connecting..." : "Disconnecting...");
-	if (cmd == 2) { wx_n = 0; wx_room_in = 0; }
+	toast(cmd == 1 ? "Checking the node..." : cmd == 2 ? "Connecting..." : "Disconnecting...");
+	if (cmd == 2) { wx_connecting = 1; wx_conn_ms = 0; wx_conn_polled = 0; wx_conn_seq = ysf.wx_seq; wx_n = 0; wx_room_in = 0; }
+	else wx_connecting = 0;		// a manual DX poll or a disconnect ends any pending "Connecting..." state
+	wiresx_draw(0);
 }
-static int wiresx_back(void) { if (!wx_n) return 0; wx_n--; wx_room_in /= 10; wiresx_draw(0); return 1; }
+static int wiresx_back(void)
+{
+	if (wx_view) { wx_view = 0; wiresx_draw(1); return 1; }		// list or search -> back to the node view
+	if (!wx_n) return 0;
+	wx_n--; wx_room_in /= 10; wiresx_draw(0); return 1;
+}
 
 // ---- Network: the radio as a tiny IP host on the cable (net.h) ----
 static uint32_t net_seen = 0xFFFFFFFF; static int net_was = -1;

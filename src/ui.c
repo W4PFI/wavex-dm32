@@ -2752,6 +2752,7 @@ static void open_app(int id)
 	if (id == A_TEXT) radio_text_listen(1);
 	if (id == A_GAME) games_open();
 	if (id == A_TOOLS) tools_list();
+	if (id == A_WIRESX) wx_view = 0;	// always open on the node view
 	if (id == A_CB) cb_open();
 	if (id == A_TONE) tone_open();
 	if (id == A_WEATHER) weather_open();
@@ -3792,7 +3793,15 @@ void ui_tick(uint32_t ms)
 	if (screen == S_APP && app_id == A_TONE) tone_tick(ms);
 	{ static uint32_t sm_t, wp_t; if (screen == S_APP && app_id == A_SMETER && (sm_t += ms) >= 100) { sm_t = 0; smeter_draw(0); }
 	  if (screen == S_APP && app_id == A_WAYPT && (wp_t += ms) >= 2000 && !toast_ms) { wp_t = 0; waypt_draw(0); }
-	  if (screen == S_APP && app_id == A_WIRESX && ysf.wx_seq != wx_seen) wiresx_draw(0);
+	  if (screen == S_APP && app_id == A_WIRESX && (ysf.wx_seq != wx_seen || ysf.wx_list_seq != wx_list_seen)) { wx_fetching = 0; wiresx_draw(0); }	// a reply landed (more rooms): stop showing "Loading more..."
+	  if (screen == S_APP && app_id == A_WIRESX && wx_view == 1 && !ysf.wx_nrooms && !wx_timedout && ysf.wx_list_seq == wx_req_seq && (wx_load_ms += ms) >= 6000) { wx_timedout = 1; wiresx_draw(0); }
+	  if (screen == S_APP && app_id == A_WIRESX && wx_fetching && (wx_fetch_ms += ms) >= 6000) { wx_fetching = 0; wiresx_draw(0); toast("No more rooms received"); }	// the P2 page never arrived
+	  if (screen == S_APP && app_id == A_WIRESX && wx_connecting) {		// a connect is pending: resolve "Connecting..." to the real outcome
+		wx_conn_ms += ms;
+		if (ysf.wx_seq != wx_conn_seq && ysf.wx_status == 3) { wx_connecting = 0; wiresx_draw(0); }	// the node reported Linked: show the room
+		else if (!wx_conn_polled && wx_conn_ms >= 2500) { if (radio_ysf_wx(1, 0)) wx_conn_polled = 1; }	// ask once how the connect went
+		else if (wx_conn_ms >= 10000) { wx_connecting = 0; wiresx_draw(0); }				// gave up waiting: fall back to the node's actual status
+	  }
 	  if (screen == S_APP && app_id == A_NET && !toast_ms && (net_hits() != net_seen || net_up() != net_was)) net_draw(0); }
 	call_tick(ms);
 	{	// End beep: a short tone when a signal heard for a second or more ends; and a warning 10 s before the TX limit

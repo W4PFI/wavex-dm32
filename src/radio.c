@@ -1363,22 +1363,45 @@ int radio_gw_send(const char *s, uint32_t n)
 	return ok;
 }
 // WIRES-X (YSF channel): a short Data FR transmission with the command; the node answers in kind (ysf.wx_*)
-int radio_ysf_wx(int cmd, uint32_t room)
+static uint8_t wx_serial;			// shared sequence number across all WIRES-X requests
+static int wx_ready(void)			// common pre-flight for any WIRES-X request
 {
-	static uint8_t serial;
 	if (txing) { why = "Busy transmitting"; return 0; }
 	if (digital_now() != 6) { why = "WIRES-X needs a YSF channel"; return 0; }
 	if (!saved.call[0]) { why = "Set your callsign (APRS app)"; return 0; }
-	uint8_t unit[20];
-	if (!ysftx_wx_unit(cmd, room, ++serial, unit)) { why = "Room ID: 5 digits"; return 0; }
+	return 1;
+}
+static int wx_send(const uint8_t *unit, int len)	// key up and transmit a prepared command (len bytes)
+{
 	ysftx_cfg_t c; memset(&c, 0, sizeof c);
 	for (int i = 0; i < 10 && saved.call[i]; i++) c.call[i] = saved.call[i];
 	c.dgid = gw_dgid();
-	ysftx_wx(&c, unit);
+	ysftx_wx_long(&c, unit, len);
 	if (!phy_tx_begin(radio_tx_hz(), power_now(), 2700, 0x5F, ysftx_chunk, ysftx_pcm)) { why = tx_policy() == 1 ? "Listen-only install" : "Out of TX band"; tune(); return 0; }
 	nx_tx = 4;				// the burst only: it ends by itself
 	txing = 1; tx_ms = 0; rv.tx = 1; rv.rx = 0; changed = 1;
 	return 1;
+}
+int radio_ysf_wx(int cmd, uint32_t room)	// DX/status, connect to a numeric room, disconnect, or list rooms
+{
+	if (!wx_ready()) return 0;
+	uint8_t unit[20];
+	if (!ysftx_wx_unit(cmd, room, ++wx_serial, unit)) { why = "Room ID: 5 digits"; return 0; }
+	return wx_send(unit, 20);
+}
+int radio_ysf_wx_sel(const char *id)		// connect to a browsed entry, echoing its exact ID (numeric or a node code)
+{
+	if (!wx_ready()) return 0;
+	uint8_t unit[20];
+	ysftx_wx_connect_id(id, ++wx_serial, unit);
+	return wx_send(unit, 20);
+}
+int radio_ysf_wx_search(const char *text, uint32_t start)	// search the room list by name, from a 1-based start
+{
+	if (!wx_ready()) return 0;
+	uint8_t unit[28];
+	ysftx_wx_search(text, start, ++wx_serial, unit);
+	return wx_send(unit, 28);
 }
 int radio_share_position(void)
 {

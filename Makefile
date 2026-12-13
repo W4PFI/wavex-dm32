@@ -63,6 +63,8 @@ test: sim
 	./build/txpace_test
 	gcc -O1 -w -Isrc -o build/nxdn_loop tests/nxdn_loop.c src/nxdn.c src/nxdntx.c src/nxdnfec.c src/fsk4.c src/ambe.c src/conceal.c src/mini.c -lm
 	./build/nxdn_loop
+	gcc -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -o build/ysftx_wx_test tests/ysftx_wx_test.c src/ysftx.c
+	./build/ysftx_wx_test
 	sh tests/rows_test.sh
 	sh tests/scan_test.sh
 	sh tests/chmode_test.sh

@@ -85,6 +85,7 @@ static void multitap(char *s, int max, int k)
 	else if (n < max) { mt_i = 0; s[n] = nt[d][0]; s[n + 1] = 0; }
 	mt_tap = d; mt_ms = 0;
 }
+static void multitap_reset(void) { mt_tap = -1; }	// forget the last key, so the next tap starts a new character (after a delete or on a fresh field)
 
 // ---- the channel editor (your zones): Up/Down field, P1 P2 / OK change, digits type, Back saves, * cancels ----
 enum { EF_NAME, EF_RX, EF_TX, EF_MODE, EF_WIDE, EF_RXT, EF_TXT, EF_TG, EF_CC, EF_TS, EF_GRP, EF_RXG, EF_SQ, EF_POW, EF_SCAN, EF_N };
