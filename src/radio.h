@@ -184,6 +184,8 @@ int radio_text_send(const char *t);
 int radio_mem_add(const char *name, uint32_t rx, uint32_t tx, uint16_t rxt, uint16_t txt, int wide);
 int radio_share_position(void);
 int radio_ysf_wx(int cmd, uint32_t room);
+int radio_ysf_wx_sel(const char *id);	// connect to a browsed room-list entry by its exact ID (numeric reflector or node code)
+int radio_ysf_wx_search(const char *text, uint32_t start);	// search the node's room list by name (1-based start)
 int radio_digital(void);			// the channel's digital mode: 0 FM, 1 DMR, 2 NXDN, 3 P25, 4 NXDN 9600, 5 dPMR, 6 YSF, 7 M17, 8 D-STAR
 int radio_dstar_via(char rpt1[9], char rpt2[9]);	// D-STAR through a gateway: its RPT1 / RPT2 (0: direct)
 int radio_gw_send(const char *s, uint32_t n);

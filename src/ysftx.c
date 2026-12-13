@@ -167,35 +167,78 @@ static void data_frame(int fi, int fn, const uint8_t *a, const uint8_t *b)
 	for (int i = 0; i < 5; i++) { memcpy(fr + 30 + 18 * i, d1 + 9 * i, 9); memcpy(fr + 30 + 18 * i + 9, d2 + 9 * i, 9); }
 	push(fr);
 }
-void ysftx_wx(const ysftx_cfg_t *cfg, const uint8_t unit[20])
+// Lay a WIRES-X command of len bytes across the Data FR frames the node reassembles (WiresX.cpp process()): frame FN 1
+// carries 20 bytes in DCH2 only (its DCH1 is ignored), each later frame 40 (DCH1 then DCH2). FT is the last frame number,
+// so most requests are one frame (len <= 20, FT 1) and only the 28-byte search needs two (FT 2).
+static void wx_send_cmd(const uint8_t *cmd, int len)
 {
-	c = *cfg; ft_now = 1;
+	int ft = len <= 20 ? 1 : 1 + (len - 20 + 39) / 40;
+	if (ft > 7) ft = 7;						// FN/FT are 3 bits; 7 frames hold 260 bytes, far past anything we send
+	ft_now = ft;
 	q_head = q_tail = q_last = 0; f_head = f_tail = 0; p_head = p_tail = 0;
 	memset(&ysftx_stats, 0, sizeof ysftx_stats);
-	uint8_t csd1[20], csd2[20], csd3[20];
+	uint8_t csd1[20], csd2[20], blank[20], buf[20 + 6 * 40];
 	memset(csd1, '*', 10); csd((char *)csd1 + 10, c.call);		// to every station, from you
 	csd((char *)csd2, c.call); memset(csd2 + 10, ' ', 10);		// downlink: you; uplink: blank
-	memset(csd3, ' ', 20);
-	data_frame(0, 0, csd1, csd2);
-	data_frame(1, 0, csd1, csd2);
-	data_frame(1, 1, csd3, unit);
-	data_frame(2, 0, csd1, csd2);
-	while (q_head % 144) { q[q_head % QN] = (uint8_t)((q_head & 2) ? 3 : 1); WX_SYNC(); q_head++; }
+	memset(blank, ' ', 20);
+	memset(buf, ' ', sizeof buf);
+	if (len > (int)sizeof buf) len = (int)sizeof buf;
+	memcpy(buf, cmd, (size_t)len);
+	data_frame(0, 0, csd1, csd2);					// header
+	data_frame(1, 0, csd1, csd2);					// CSD
+	data_frame(1, 1, blank, buf);					// FN 1: the command's first 20 bytes in DCH2
+	for (int fn = 2; fn <= ft; fn++)				// FN 2..: DCH1 then DCH2, 40 bytes a frame
+		data_frame(1, fn, buf + (fn - 2) * 40 + 20, buf + (fn - 2) * 40 + 40);
+	data_frame(2, 0, csd1, csd2);					// terminator
+	while (q_head % 144) { q[q_head % QN] = (uint8_t)((q_head & 2) ? 3 : 1); WX_SYNC(); q_head++; }	// WX_SYNC: 1.5's TX watchdog kick
 	q_last = q_head;
 	state = 1;
 }
-// the command: serial, 5D <code> 5F, (connect: the room ID as 5 digits at 5-9), ETX, a checksum; spaces after
-int ysftx_wx_unit(int cmd, uint32_t room, uint8_t serial, uint8_t out[20])	// cmd 1 search, 2 connect, 3 disconnect
+void ysftx_wx(const ysftx_cfg_t *cfg, const uint8_t unit[20]) { c = *cfg; wx_send_cmd(unit, 20); }
+void ysftx_wx_long(const ysftx_cfg_t *cfg, const uint8_t *cmd, int len) { c = *cfg; wx_send_cmd(cmd, len); }
+// The command: serial, 5D <code> 5F, then the argument from byte 5 (connect the 5-digit room ID at 5-9; ALL the page
+// "01" + a 3-digit 1-based start at 5-9), ETX, a checksum (an 8-bit sum through the ETX), spaces to fill. DX and
+// disconnect carry no argument, so the ETX follows 5F directly at byte 4; nodes read the argument from byte 5 regardless.
+int ysftx_wx_unit(int cmd, uint32_t room, uint8_t serial, uint8_t out[20])	// cmd 1 DX/status, 2 connect, 3 disconnect, 4 list rooms
 {
-	static const uint8_t code[4] = { 0, 0x71, 0x23, 0x2A };
-	if (cmd < 1 || cmd > 3 || (cmd == 2 && room > 99999)) return 0;
+	static const uint8_t code[5] = { 0, 0x71, 0x23, 0x2A, 0x66 };
+	if (cmd < 1 || cmd > 4 || (cmd == 2 && room > 99999) || (cmd == 4 && room > 999)) return 0;
 	memset(out, ' ', 20);
 	out[0] = serial; out[1] = 0x5D; out[2] = code[cmd]; out[3] = 0x5F;
-	int end = 4;
+	int end = 4;			// DX / disconnect carry no argument: ETX right after 5F
 	if (cmd == 2) { for (int i = 10; i > 5; room /= 10) out[--i] = (uint8_t)('0' + room % 10); end = 10; }
+	else if (cmd == 4) { out[5] = '0'; out[6] = '1'; for (int i = 10; i > 7; room /= 10) out[--i] = (uint8_t)('0' + room % 10); end = 10; }
 	out[end] = 3;
 	uint8_t s = 0; for (int i = 0; i <= end; i++) s += out[i];
 	out[end + 1] = s;
+	return 1;
+}
+// Connect to a browsed room-list entry by the exact 5-character ID the node put in the record, echoed back verbatim
+// (a numeric reflector number, or a node's own code): the radio is a dumb terminal that never interprets the ID.
+int ysftx_wx_connect_id(const char *id, uint8_t serial, uint8_t out[20])
+{
+	memset(out, ' ', 20);
+	out[0] = serial; out[1] = 0x5D; out[2] = 0x23; out[3] = 0x5F;		// connect (CONN_REQ); payload (the ID) at byte 5
+	for (int i = 0; i < 5 && id[i]; i++) out[5 + i] = (uint8_t)id[i];	// 5 bytes, space-padded if the stored ID is short
+	out[10] = 3;
+	uint8_t s = 0; for (int i = 0; i <= 10; i++) s += out[i];
+	out[11] = s;
+	return 1;
+}
+// Search the room list by name: an ALL request (5D 66 5F) whose payload is "11" (search, vs "01" for a page), a 3-digit
+// 1-based start, and a 16-char search string (uppercased, space-padded); ETX and checksum follow. 28 bytes -> two frames.
+int ysftx_wx_search(const char *text, uint32_t start, uint8_t serial, uint8_t out[28])
+{
+	if (start < 1) start = 1;
+	if (start > 999) start = 999;
+	memset(out, ' ', 28);
+	out[0] = serial; out[1] = 0x5D; out[2] = 0x66; out[3] = 0x5F;		// ALL_REQ; byte 4 blank (the node reads from byte 5)
+	out[5] = '1'; out[6] = '1';
+	out[7] = (uint8_t)('0' + start / 100 % 10); out[8] = (uint8_t)('0' + start / 10 % 10); out[9] = (uint8_t)('0' + start % 10);
+	for (int i = 0; i < 16 && text[i]; i++) { char ch = text[i]; out[10 + i] = (uint8_t)(ch >= 'a' && ch <= 'z' ? ch - 32 : ch); }
+	out[26] = 3;
+	uint8_t s = 0; for (int i = 0; i <= 26; i++) s += out[i];
+	out[27] = s;
 	return 1;
 }
 int ysftx_chunk(uint8_t out[36])
