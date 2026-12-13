@@ -264,6 +264,11 @@ static void wx_reply_all(const uint8_t *d, int len)
 		int gap = 0;
 		for (int i = 0; i < 50; i++) if (d[off + i] == 0) { gap = 1; break; }
 		if (gap) break;
+		// Skip a record we already hold: some nodes (e.g. openSPOT) ignore the "start" index and resend the same list for a
+		// "more" page instead of paginating, so a dropped duplicate keeps the browsed list from growing with repeats.
+		int dup = 0;
+		for (int j = 0; j < ysf.wx_nrooms && !dup; j++) { dup = 1; for (int i = 0; i < 5; i++) if ((char)d[off + 1 + i] != ysf.wx_rooms[j].id[i]) { dup = 0; break; } }
+		if (dup) continue;
 		wx_room_t *r = &ysf.wx_rooms[ysf.wx_nrooms];
 		for (int i = 0; i < 5; i++) r->id[i] = (char)d[off + 1 + i];
 		r->id[5] = 0;

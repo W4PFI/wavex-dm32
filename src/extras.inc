@@ -257,23 +257,25 @@ static uint32_t wx_load_ms;		// time spent waiting for a list reply; past the ti
 static int wx_timedout;			// 1 once we have given up waiting (some nodes, e.g. an openSPOT, never answer ALL)
 static int wx_fetching;			// 1 while a P2 "more" page is on its way (cleared when it lands or times out)
 static uint32_t wx_fetch_ms;		// how long that page has been awaited
+static uint16_t wx_fetch_base;		// ysf.wx_nrooms when a "more" page went out; if the list doesn't grow past it, the node is repeating itself
+static int wx_list_full;		// 1 once a "more" page brought nothing new: we hold all the node will give, so stop offering "more"
 static char wx_search[17];		// the room-name search string being typed / last searched
 static int wx_list_search;		// 1 if the current list is search results (so "more" pages the search, not the full list)
 static uint32_t wx_req_seq;		// ysf.wx_list_seq captured when a request went out; a reply advancing it means the node answered
 static int wx_connecting;		// 1 after a connect request: show "Connecting..." until the node reports Linked, we re-poll, or it times out
 static uint32_t wx_conn_ms, wx_conn_seq;	// how long that connect has been in flight, and ysf.wx_seq when it went out (so the result is a NEW status)
 static int wx_conn_polled;		// 1 once we have re-polled the node's status during a pending connect (one extra DX, to learn the outcome)
-static int wx_more(void) { return ysf.wx_nrooms < ysf.wx_total && ysf.wx_nrooms < WX_MAXROOMS; }	// another page to fetch
+static int wx_more(void) { return !wx_list_full && ysf.wx_nrooms < ysf.wx_total && ysf.wx_nrooms < WX_MAXROOMS; }	// another page to fetch (unless a page already proved the node is just repeating its list)
 static int wx_request_list(void)	// ask the node for the room list from the top (a fresh browse, or a retry if a reply was lost)
 {
 	ysf_wx_list_reset();
 	if (!radio_ysf_wx(4, 1)) { toast(radio_tx_why()); return 0; }
-	lst_i = lst_top = 0; wx_load_ms = 0; wx_timedout = 0; wx_list_search = 0; wx_req_seq = ysf.wx_list_seq; toast("Loading rooms...");
+	lst_i = lst_top = 0; wx_load_ms = 0; wx_timedout = 0; wx_list_search = 0; wx_list_full = 0; wx_req_seq = ysf.wx_list_seq; toast("Loading rooms...");
 	return 1;
 }
 static int wx_run_search(uint32_t start)	// search by name; start 1 is a fresh search (clears the list), higher pages it
 {
-	if (start <= 1) { ysf_wx_list_reset(); lst_i = lst_top = 0; }
+	if (start <= 1) { ysf_wx_list_reset(); lst_i = lst_top = 0; wx_list_full = 0; }
 	if (!radio_ysf_wx_search(wx_search, start)) { toast(radio_tx_why()); return 0; }
 	wx_load_ms = 0; wx_timedout = 0; wx_list_search = 1; wx_req_seq = ysf.wx_list_seq;
 	return 1;
@@ -303,9 +305,9 @@ static void wx_list_draw(int full)
 		char hint[48];
 		if (wx_fetching) put_s(hint, "Loading more rooms...");	// a P2 page is still on its way
 		else { char *p = put_s(hint, "OK: connect   "); put_s(p, wx_more() ? "P2: more   Back: node" : "Back: node"); }
-		char title[32]; uint16_t tot = ysf.wx_total < ysf.wx_nrooms ? ysf.wx_nrooms : ysf.wx_total;	// what the node says it has in all
-		char *q = put_s(title, "Rooms  "); q = put_u(q, ysf.wx_nrooms, 1, ' '); q = put_s(q, " of "); q = put_u(q, tot, 1, ' ');
-		if (tot >= 999) put_s(q, "+");		// the node clamps its grand total at 999, i.e. "that many or more"
+		// Show the count we actually hold, never the node's claimed grand total: that total is unreliable (openSPOT clamps it to
+		// 999 and can overcount), so "Rooms 7" is honest where "7 of 8" only confused. wx_total still gates "more" (see wx_more).
+		char title[32]; char *q = put_s(title, "Rooms  "); put_u(q, ysf.wx_nrooms, 1, ' ');
 		list_set(ysf.wx_nrooms, lst_i < ysf.wx_nrooms ? lst_i : 0, wx_room_row);
 		list_draw(title, hint);
 	}
@@ -375,7 +377,7 @@ static void wiresx_key(int k)
 		}
 		if (k == K_P2) {		// fetch the next page, of either the full list or the current search
 			if (!wx_more()) toast("That's all of them");
-			else if (wx_list_search ? radio_ysf_wx_search(wx_search, ysf.wx_nrooms + 1u) : radio_ysf_wx(4, ysf.wx_nrooms + 1u)) { wx_fetching = 1; wx_fetch_ms = 0; wiresx_draw(0); }
+			else if (wx_list_search ? radio_ysf_wx_search(wx_search, ysf.wx_nrooms + 1u) : radio_ysf_wx(4, ysf.wx_nrooms + 1u)) { wx_fetching = 1; wx_fetch_ms = 0; wx_fetch_base = ysf.wx_nrooms; wiresx_draw(0); }
 			else toast(radio_tx_why());
 			return;
 		}

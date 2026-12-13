@@ -3793,9 +3793,12 @@ void ui_tick(uint32_t ms)
 	if (screen == S_APP && app_id == A_TONE) tone_tick(ms);
 	{ static uint32_t sm_t, wp_t; if (screen == S_APP && app_id == A_SMETER && (sm_t += ms) >= 100) { sm_t = 0; smeter_draw(0); }
 	  if (screen == S_APP && app_id == A_WAYPT && (wp_t += ms) >= 2000 && !toast_ms) { wp_t = 0; waypt_draw(0); }
-	  if (screen == S_APP && app_id == A_WIRESX && (ysf.wx_seq != wx_seen || ysf.wx_list_seq != wx_list_seen)) { wx_fetching = 0; wiresx_draw(0); }	// a reply landed (more rooms): stop showing "Loading more..."
+	  if (screen == S_APP && app_id == A_WIRESX && (ysf.wx_seq != wx_seen || ysf.wx_list_seq != wx_list_seen)) {	// a reply landed (more rooms): stop showing "Loading more..."
+		if (wx_fetching && ysf.wx_list_seq != wx_list_seen && ysf.wx_nrooms <= wx_fetch_base) wx_list_full = 1;	// the "more" page added no new rooms: node is repeating its list, so stop offering "more"
+		wx_fetching = 0; wiresx_draw(0);
+	  }
 	  if (screen == S_APP && app_id == A_WIRESX && wx_view == 1 && !ysf.wx_nrooms && !wx_timedout && ysf.wx_list_seq == wx_req_seq && (wx_load_ms += ms) >= 6000) { wx_timedout = 1; wiresx_draw(0); }
-	  if (screen == S_APP && app_id == A_WIRESX && wx_fetching && (wx_fetch_ms += ms) >= 6000) { wx_fetching = 0; wiresx_draw(0); toast("No more rooms received"); }	// the P2 page never arrived
+	  if (screen == S_APP && app_id == A_WIRESX && wx_fetching && (wx_fetch_ms += ms) >= 6000) { wx_fetching = 0; wx_list_full = 1; wiresx_draw(0); toast("No more rooms received"); }	// the P2 page never arrived: treat as the end of the list and stop offering "more" (the node's grand total is unreliable, so a timed-out page is our only end signal)
 	  if (screen == S_APP && app_id == A_WIRESX && wx_connecting) {		// a connect is pending: resolve "Connecting..." to the real outcome
 		wx_conn_ms += ms;
 		if (ysf.wx_seq != wx_conn_seq && ysf.wx_status == 3) { wx_connecting = 0; wiresx_draw(0); }	// the node reported Linked: show the room
