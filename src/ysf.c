@@ -21,6 +21,7 @@
 #include "mini.h"
 
 ysf_state_t ysf;
+
 static const int8_t sync[20] = { -3, 3, 3, 1, 3, -3, 1, 3, -3, 1, -1, 3, 3, -1, 1, -3, 3, 1, -3, 3 };	// D471C9634D
 static uint8_t dibit(int8_t s) { return s == 3 ? 1 : s == 1 ? 0 : s == -1 ? 2 : 3; }
 static int gb(const uint8_t *p, unsigned i) { return (p[i >> 3] >> (7 - (i & 7))) & 1; }
@@ -104,6 +105,7 @@ static int fich(const uint8_t *in)
 	uint16_t c = crc16(f, 4);
 	if (f[4] != (uint8_t)(c >> 8) || f[5] != (uint8_t)c) return 0;
 	ysf.fi = f[0] >> 6; ysf.fn = (f[1] >> 3) & 7; ysf.ft = f[1] & 7; ysf.dt = f[2] & 3; ysf.dgid = f[3] & 0x7F;
+	ysf.bn = f[0] & 3; ysf.bt = (f[1] >> 6) & 3;	// block number / total: WIRES-X data longer than one block (the room list)
 	return 1;
 }
 static int dch(const uint8_t *in, int len, int nine, uint8_t *data)
@@ -117,6 +119,8 @@ static int dch(const uint8_t *in, int len, int nine, uint8_t *data)
 	return 1;
 }
 static void wx_frame(const uint8_t *pl);
+static void wx_term(void);
+static void wx_begin(void);
 static void callsign(char *dst, const uint8_t *src)
 {
 	int n = 0;
@@ -177,6 +181,8 @@ static void frame(const int8_t *s, int n)
 		for (int i = 0; i < 5; i++) memcpy(c1 + 9 * i, pl + 18 * i, 9);
 		if (dch(c1, 20, 1, d)) { callsign(ysf.dst, d); callsign(ysf.src, d + 10); ysf.ids++; }
 		ysf.active = ysf.fi == 0;
+		if (ysf.fi == 0 && ysf.dt == 1) wx_begin();	// a WIRES-X reply starts (header sent 3x: a reliable trigger)
+		if (ysf.fi == 2 && ysf.dt == 1) wx_term();	// a WIRES-X reply ends: dispatch whatever we have assembled
 		return;
 	}
 	if (ysf.fi != 1) return;
@@ -199,40 +205,135 @@ static void frame(const int8_t *s, int n)
 // WIRES-X replies (layout as YSFGateway's WiresX.cpp writes them, and DM32-nxdn-p25 reads them): Data FR frames
 // FN 1..FT; frame 1's DCH2 and both DCHs of the frames after it are the data; "5D 51/41 5F 26", node ID (5 digits),
 // node name (10), ..., status digit at 35; linked: room ID at 36, its name at 41; ETX 03 then a checksum
-static uint8_t wx_buf[260]; static int wx_next, wx_count;
+#define WX_BLK 260			// bytes one block (FN 1..FT=7) carries; the room list spans up to four of them
+static uint8_t wx_buf[4 * WX_BLK]; static int wx_max, wx_active;
 static int wx_id(const uint8_t *in, uint32_t *o) { uint32_t v = 0; for (int i = 0; i < 5; i++) { if (in[i] < '0' || in[i] > '9') return 0; v = v * 10 + (uint32_t)(in[i] - '0'); } *o = v; return 1; }
 static void wx_text(char *o, const uint8_t *in, int n) { while (n && in[n - 1] == ' ') n--; for (int i = 0; i < n; i++) o[i] = in[i] >= ' ' && in[i] <= '~' ? (char)in[i] : '?'; o[n] = 0; }
-static void wx_reply(const uint8_t *d, int len)
+static void wx_reply(const uint8_t *d, int len)		// DX / connect status: this node and the one room it is linked to
 {
-	int end = len - 2;
-	for (; end >= 36; end--) {
-		uint8_t s = 0; for (int i = 0; i <= end; i++) s += d[i];
-		if (d[end] == 3 && s == d[end + 1]) break;
-	}
-	if (end < 36 || d[1] != 0x5D || d[3] != 0x5F || d[4] != 0x26 || (d[2] != 0x51 && d[2] != 0x41) || d[35] < '0' || d[35] > '3') return;
-	if (!wx_id(d + 5, &ysf.wx_node_id)) return;
-	ysf.wx_cmd = d[2] == 0x51 ? 1 : 2; ysf.wx_status = (uint8_t)(d[35] - '0');
-	wx_text(ysf.wx_node, d + 10, 10);
+	// Hardware-repeater replies (marked by id byte 0x29: DX 0x52, connect/disconnect status 0x42) prepend an 18-byte block
+	// before the node id; the rest of the layout is identical, so every field is read through this offset. Software gateways
+	// (id 0x26: 0x51 DX, 0x41 connect) use 0.
+	int o = (d[4] == 0x29) ? 18 : 0;
+	if (len < 36 + o) return;
+	// A dropped frame leaves 0x00 holes in the reassembled reply. The node id, name and status byte (through byte 35) are
+	// always populated, so a 0x00 there means the reply was only partly decoded -- reject it rather than publish a false
+	// status. (The reflector fields past byte 35 are intentionally left 0x00 by some repeaters when not linked, so they
+	// are not part of this check; a partial reply also fails the linked test below, which needs a printable name field.)
+	for (int i = 5 + o; i <= 35 + o; i++) if (d[i] == 0) return;
+	int end = len - 2;	// the node's end-of-data marker (0x03 + checksum), or the payload length if it is framed oddly
+	for (int e = len - 2; e >= 36 + o; e--) { uint8_t s = 0; for (int i = 0; i <= e; i++) s += d[i]; if (d[e] == 3 && s == d[e + 1]) { end = e; break; } }
+	ysf.wx_cmd = (d[2] == 0x51 || d[2] == 0x52) ? 1 : 2;
+	if (!wx_id(d + 5 + o, &ysf.wx_node_id)) ysf.wx_node_id = 0;	// node id may be non-numeric: then 0, and the UI shows the name
+	wx_text(ysf.wx_node, d + 10 + o, 10);
 	ysf.wx_room = 0; ysf.wx_name[0] = 0;
-	if (ysf.wx_status == 3 && end >= 57 && wx_id(d + 36, &ysf.wx_room)) wx_text(ysf.wx_name, d + 41, 16);
+	// Linked when the linked-room name field (byte 41) is non-blank: nodes fill it only when linked, and the status byte
+	// at 35 is unreliable (not all nodes use the 0..3 convention). The reflector number at byte 36 may be non-numeric.
+	int linked = end >= 57 + o && d[41 + o] > ' ' && d[41 + o] <= '~';
+	if (linked) {
+		ysf.wx_status = 3;
+		wx_id(d + 36 + o, &ysf.wx_room);
+		wx_text(ysf.wx_name, d + 41 + o, 16);
+	} else {
+		ysf.wx_status = (d[35 + o] >= '0' && d[35 + o] <= '3') ? (uint8_t)(d[35 + o] - '0') : 2;
+	}
 	ysf.wx_seq++;
+	ysf.wx_stat_seq++;	// survives a decoder restart, so a pending connect detects this reply even after the TX reset wx_seq to 0
+}
+// ALL / search reply: a 2-byte message type, node id (5) at byte 7, node name (10) at 12, a 3-digit grand total at 25, a CR
+// at 28, then 50-byte records: a category digit, id (5), name (16), user count (3), 10 blank, description (14), CR. Browsed
+// 20 at a time, so records are appended across pages. Ids are kept as text, since some nodes use names rather than numbers.
+static void wx_reply_all(const uint8_t *d, int len)
+{
+	// Unlike the DX/status replies, the list/search reply carries no 18-byte prefix on any node: the node id sits at byte 7,
+	// the 3-digit grand total at 25-27 and the CR that ends the header at 28, for software gateways and hardware repeaters
+	// alike (see YSFGateway sendAllReply/sendSearchReply). Only the 2-byte message type at 5-6 differs between them
+	// ("21"/"02" for a gateway, other values for a repeater), so we don't gate on it -- dispatch already matched the ALL
+	// response code, and the numeric total plus the per-record checks below are the real validation.
+	if (len < 29 || d[28] != 0x0D) return;
+	uint32_t total = 0;
+	for (int i = 25; i < 28; i++) { if (d[i] < '0' || d[i] > '9') return; total = total * 10 + (uint32_t)(d[i] - '0'); }
+	ysf.wx_total = (uint16_t)(total > 0xFFFF ? 0xFFFF : total);
+	// Each 50-byte record opens with a category digit (gateways use '5'/'1'; repeaters also use '3' for a node, etc.), then a
+	// 5-char id. Accept any digit so node entries aren't dropped; the space padding after the last record ends the loop.
+	for (int off = 29; off + 50 <= len && d[off] >= '0' && d[off] <= '9' && ysf.wx_nrooms < WX_MAXROOMS; off += 50) {
+		int idok = 1;			// accept any printable id (a room number, or a node's own code); stop at junk
+		for (int i = 0; i < 5; i++) { uint8_t ch = d[off + 1 + i]; if (ch < ' ' || ch > '~') { idok = 0; break; } }
+		if (!idok) break;
+		// A lost/garbled frame leaves a 0x00 hole in the reassembled stream; YSFGateway space-pads every record field, so a
+		// 0x00 anywhere in these 50 bytes means this record was only partly decoded. Stop rather than store a half-record.
+		int gap = 0;
+		for (int i = 0; i < 50; i++) if (d[off + i] == 0) { gap = 1; break; }
+		if (gap) break;
+		// Skip a record we already hold: some nodes (e.g. openSPOT) ignore the "start" index and resend the same list for a
+		// "more" page instead of paginating, so a dropped duplicate keeps the browsed list from growing with repeats.
+		int dup = 0;
+		for (int j = 0; j < ysf.wx_nrooms && !dup; j++) { dup = 1; for (int i = 0; i < 5; i++) if ((char)d[off + 1 + i] != ysf.wx_rooms[j].id[i]) { dup = 0; break; } }
+		if (dup) continue;
+		wx_room_t *r = &ysf.wx_rooms[ysf.wx_nrooms];
+		for (int i = 0; i < 5; i++) r->id[i] = (char)d[off + 1 + i];
+		r->id[5] = 0;
+		wx_text(r->name, d + off + 6, 16);
+		uint32_t cnt = 0;
+		for (int i = 0; i < 3; i++) { uint8_t ch = d[off + 22 + i]; if (ch >= '0' && ch <= '9') cnt = cnt * 10 + (uint32_t)(ch - '0'); }
+		r->count = (uint16_t)cnt;
+		ysf.wx_nrooms++;
+	}
+	ysf.wx_list_seq++;
+}
+static void wx_dispatch(const uint8_t *d, int len)	// route a reassembled reply by its response code
+{
+	// Signature "5D <code> 5F" at bytes 1-3. Byte 4 is an implementation-specific id (0x26 software gateway, 0x29 hardware
+	// repeater, 0x25 openSPOT connect/disconnect, ...), so we don't gate on its value -- the per-reply checks below validate.
+	if (len < 6 || d[1] != 0x5D || d[3] != 0x5F) return;
+	// A hardware repeater answers DX/status with the software code + 1 and id byte 0x29 (DX 0x51->0x52, status 0x41->0x42),
+	// but its room-list/search reply keeps code 0x46, so route all of 0x51/0x52/0x41/0x42 to wx_reply and 0x46 to the list.
+	if (d[2] == 0x51 || d[2] == 0x52 || d[2] == 0x41 || d[2] == 0x42) wx_reply(d, len);	// DX / connect-disconnect status
+	else if (d[2] == 0x46) wx_reply_all(d, len);					// ALL room list / search
+}
+// Data FR reassembly. The node streams one contiguous buffer across blocks BN 0..BT, each carrying frames FN 1..FT (FN 0
+// is a CSD header with no data): FN 1 has data in DCH2 only, FN 2.. in both DCHs. For every block after the first, FN 1's
+// DCH2 opens with an inserted 0x00 pad and so holds 19 data bytes, not 20 (see YSFGateway createReply). Each frame goes
+// at its own fixed offset in the stream, so a frame lost or garbled over the air leaves only a small gap instead of
+// aborting the whole reply (a long room list is 30-odd frames; demanding every one is why it never completed before).
+// The last frame of the last block, or the terminator (wx_term), dispatches whatever has arrived.
+static int wx_off(int bn, int fn)	// byte offset in the reconstructed stream of frame (bn, fn)'s data; fn >= 1
+{
+	int base = bn == 0 ? 0 : 260 + (bn - 1) * 259;			// block 0 carries 260 bytes, each later block 259
+	return base + (fn == 1 ? 0 : (bn == 0 ? 20 : 19) + (fn - 2) * 40);
 }
 static void wx_frame(const uint8_t *pl)
 {
-	if (ysf.fn == 0 || ysf.ft < 2 || ysf.fn > ysf.ft) { if (ysf.fn != 0) wx_next = 0; return; }
+	if (ysf.fn == 0 || ysf.fn > 7 || ysf.bn > 3) return;	// FN 0 is a CSD header (no data); anything out of range is junk
 	uint8_t c1[45], c2[45], d1[20], d2[20];
 	for (int i = 0; i < 5; i++) { memcpy(c1 + 9 * i, pl + 18 * i, 9); memcpy(c2 + 9 * i, pl + 18 * i + 9, 9); }
 	int ok1 = dch(c1, 20, 1, d1), ok2 = dch(c2, 20, 1, d2);
-	if (ysf.fn == 1) { if (!ok2) { wx_next = 0; return; } wx_count = ysf.ft; wx_next = 2; memcpy(wx_buf, d2, 20); return; }
-	if (ysf.fn != wx_next || ysf.ft != wx_count || !ok1 || !ok2) { wx_next = 0; return; }
-	int at = (2 * ysf.fn - 3) * 20;
-	if (at + 40 > (int)sizeof wx_buf) { wx_next = 0; return; }
-	memcpy(wx_buf + at, d1, 20); memcpy(wx_buf + at + 20, d2, 20);
-	wx_next++;
-	if (ysf.fn == ysf.ft) { wx_next = 0; wx_reply(wx_buf, at + 40); }
+	if (!wx_active && ysf.bn == 0 && ysf.fn == 1) wx_begin();	// fallback start if the header was missed
+	if (!wx_active) return;					// data without a start (we joined mid-reply): wait for the next one
+	int off = wx_off(ysf.bn, ysf.fn);
+	if (ysf.fn == 1) {					// first data frame of a block: DCH2 only (later blocks drop a pad byte)
+		int m = ysf.bn ? 19 : 20;
+		if (off + m > (int)sizeof wx_buf) return;
+		if (ok2) { memcpy(wx_buf + off, d2 + (ysf.bn ? 1 : 0), (size_t)m); if (off + m > wx_max) wx_max = off + m; }
+	} else {						// FN 2..FT: 40 data bytes, DCH1 then DCH2, each kept only if it decoded
+		if (off + 40 > (int)sizeof wx_buf) return;
+		if (ok1) memcpy(wx_buf + off, d1, 20);
+		if (ok2) memcpy(wx_buf + off + 20, d2, 20);
+		if ((ok1 || ok2) && off + 40 > wx_max) wx_max = off + 40;
+	}
+	if (ysf.fn == ysf.ft && ysf.bn >= ysf.bt) wx_term();	// last frame of the last block: dispatch what we have
 }
-static const fsk4_cfg_t cfg = { 5, sync, 20, 480, frame, 0, 0, 0, 0 };
-void ysf_start(void) { memset(&ysf, 0, sizeof ysf); aq_h = aq_t = iq_h = iq_t = 0; conceal_reset(&ysf_cv); conceal_reset(&ysf_ca); imbe_init(); fsk4_start(&cfg); }
+static void wx_begin(void) { wx_max = 0; wx_active = 1; memset(wx_buf, 0, sizeof wx_buf); }	// start collecting a fresh reply
+static void wx_term(void)	// a WIRES-X reply ended (last frame seen, or a terminator frame arrived): hand it over once
+{
+	if (!wx_active) return;
+	int n = wx_max; wx_active = 0; wx_dispatch(wx_buf, n);
+}
+void ysf_wx_list_reset(void) { ysf.wx_nrooms = 0; ysf.wx_total = 0; ysf.wx_list_seq++; }
+static const fsk4_cfg_t cfg = { 5, sync, 20, 480, frame, 0, 0, 0, 0 };	// 1.5 added a field to fsk4_cfg_t (the extra 0)
+// Re-tapping the receiver (including after we transmit a WIRES-X request) resets the decoder, but NOT the browsed room
+// list: that is session state the UI accumulates across several requests, cleared only by ysf_wx_list_reset.
+void ysf_start(void) { memset(&ysf, 0, (size_t)((char *)&ysf.wx_list_seq - (char *)&ysf)); aq_h = aq_t = iq_h = iq_t = 0; conceal_reset(&ysf_cv); conceal_reset(&ysf_ca); imbe_init(); fsk4_start(&cfg); }
 void ysf_samples(const int16_t *x, int n) { fsk4_samples(x, n); }
 void ysf_poll(void)
 {
