@@ -485,7 +485,8 @@ static uint8_t wf[64][SCOPE_N] __attribute__((aligned(4)));	// (scope.inc's wate
 #define WXL ((ysf_wx_list_t *)(void *)wf)
 _Static_assert(sizeof(ysf_wx_list_t) <= sizeof wf, "the WIRES-X rooms' list fits in the scope's waterfall");
 static uint32_t wx_room_in; static int wx_n; static uint32_t wx_seen, wxl_seen;
-static int wx_view, wx_kind, wx_start, wx_wait_ms;	// view 1: the rooms; kind 4 all, 5 FCS; the first asked
+static int wx_view, wx_kind, wx_start, wx_wait_ms;	// view 1: the rooms, 2: typing a name to find; kind 4 all, 5 FCS/search
+static char wx_find[17]; static int wx_finding;		// the name being searched, and 1 while the current browse is that search
 static void wxl_row(int i, char *a, char *b)
 {
 	const ysf_wx_room_t *r = &WXL->r[i];	// the room name on the left, its ID (what a connect echoes back) on the right
@@ -495,9 +496,9 @@ static void wxl_row(int i, char *a, char *b)
 static void wiresx_list_draw(void)
 {
 	ysf_wx_list_t *L = WXL;
-	char t[48], *p = put_s(t, wx_kind == 5 ? "FCS " : "Rooms ");	// the count actually held (a node may send several lists,
-	if (L->n) put_u(p, L->n, 1, ' ');				// e.g. the rooms then the XLX modules; the node's own total is unreliable)
-	else put_s(p, wx_kind == 5 ? "rooms" : "of node");
+	char t[48], *p = put_s(t, wx_finding ? "Find " : wx_kind == 5 ? "FCS " : "Rooms ");	// the count actually held (a node may
+	if (L->n) put_u(p, L->n, 1, ' ');				// send several lists, e.g. rooms then XLX modules; its own total is unreliable)
+	else put_s(p, wx_finding ? "no match" : wx_kind == 5 ? "rooms" : "of node");
 	list_set(L->n, lst_i < L->n ? lst_i : 0, wxl_row); lst_small = 1;
 	if (!L->n) {
 		const char *l1 = L->done == 1 ? "No rooms" : L->done == 2 ? "Reply cut short" : wx_wait_ms >= 20000 ? "No answer" : "Asking the node...";
@@ -511,11 +512,24 @@ static void wiresx_list_draw(void)
 	}
 	wxl_seen = L->seq;
 }
+static void wiresx_find_draw(void)	// typing a room name to search this node (code 0x66 with the name, like the FCS preset)
+{
+	char t[40], *p;
+	gfx_clear(C_BG);
+	app_title("Find a room");
+	gfx_round(CARD_X, 120, CARD_W, 72, 14, C_CARD, C_BG);
+	gfx_text(&f_tiny, 14, 126, "ROOM NAME", C_DIM, C_CARD);
+	p = put_s(t, wx_find); put_s(p, "_");
+	text_fit(&f_med, 14, 148, t, wx_find[0] ? C_TEXT : C_SEP, C_CARD, SAFE_W - 10);
+	gfx_text_c(&f_tiny, SAFE_W / 2, 214, "0-9: letters (tap)   Back: delete", C_DIM, C_BG);
+	gfx_text_c(&f_tiny, SAFE_W / 2, 230, "OK: search this node", C_DIM, C_BG);
+}
 static void wiresx_draw(int full)
 {
 	char t[80], *p;
+	if (wx_view == 2) { wiresx_find_draw(); return; }
 	if (wx_view) { wiresx_list_draw(); wx_seen = ysf.wx_seq; return; }
-	if (full) { app_title("WIRES-X"); gfx_text_c(&f_tiny, SAFE_W / 2, 262, "OK: node   0-9 #: connect   *: off", C_DIM, C_BG); gfx_text_c(&f_tiny, SAFE_W / 2, 278, "P1: all rooms   P2: FCS rooms", C_DIM, C_BG); }
+	if (full) { app_title("WIRES-X"); gfx_text_c(&f_tiny, SAFE_W / 2, 262, "OK: node   0-9 #: connect   *: off", C_DIM, C_BG); gfx_text_c(&f_tiny, SAFE_W / 2, 278, "P1: all   P2: FCS   Up: find by name", C_DIM, C_BG); }
 	gfx_round(CARD_X, 52, CARD_W, 110, 14, C_CARD, C_BG);
 	gfx_text(&f_tiny, 14, 58, "NODE", C_DIM, C_CARD);
 	if (!ysf.wx_seq) gfx_text(&f_small, 14, 76, rv.mode == 6 ? "Not asked yet: OK asks it" : "Switch to YSF first", C_DIM, C_CARD);
@@ -541,7 +555,8 @@ static void wiresx_open(void) { memset(WXL, 0, sizeof *WXL); ysf_wx_list = WXL; 
 static void wiresx_ask(int kind, int start)
 {
 	if (start < 1) start = 1;
-	if (!radio_ysf_wx(kind, (uint32_t)start, kind == 5 ? "FCS" : 0)) { toast(radio_tx_why()); return; }
+	// kind 5 is a name search (code 0x66 with a 16-char name): the user's text when searching, else the "FCS" preset.
+	if (!radio_ysf_wx(kind, (uint32_t)start, kind == 5 ? (wx_finding ? wx_find : "FCS") : 0)) { toast(radio_tx_why()); return; }
 	if (start <= 1) { WXL->n = 0; WXL->total = 0; }	// a fresh browse clears the list; a "more" page appends to it (deduped)
 	WXL->done = 0; WXL->seq++;
 	wx_kind = kind; wx_start = start; wx_wait_ms = 0; wx_view = 1; lst_i = 0;
@@ -555,8 +570,20 @@ static void wiresx_connect(const char *id)	// connect to a browsed room, echoing
 }
 static void wiresx_key(int k)
 {
-	if (k == K_P1 || k == K_P2) {		// the rooms: P1 all, P2 FCS; in the list P1 back 20, P2 the next 20
-		if (!wx_view) { wiresx_ask(k == K_P1 ? 4 : 5, 1); return; }
+	if (wx_view == 2) {			// typing a name: tap 0-9 for letters, OK searches, Back deletes (wiresx_back)
+		if (k >= K_0 && k <= K_9) { multitap(wx_find, 16, k); wiresx_draw(0); return; }
+		if (k == K_OK) {
+			int n = 0; while (wx_find[n] == ' ') n++;
+			if (!wx_find[n]) { toast("Type a name to find"); return; }
+			wx_finding = 1; wiresx_ask(5, 1);	// a name search (same code 0x66 reply path as the room list / FCS)
+		}
+		return;
+	}
+	if (!wx_view && (k == K_UP || k == K_DOWN)) {	// the node page: Up/Down opens the name search (every button is taken)
+		wx_find[0] = 0; wp_tap_reset(); wx_view = 2; wiresx_draw(1); return;
+	}
+	if (k == K_P1 || k == K_P2) {		// the rooms: P1 all, P2 FCS; in the list P1 back to top, P2 the next page
+		if (!wx_view) { wx_finding = 0; wiresx_ask(k == K_P1 ? 4 : 5, 1); return; }
 		if (k == K_P1) { wiresx_ask(wx_kind, 1); return; }			// P1 in the list: start the browse over from the top
 		if (WXL->n >= (int)(sizeof WXL->r / sizeof WXL->r[0])) { toast("The list is full"); return; }
 		wiresx_ask(wx_kind, wx_start + 20); return;				// P2 in the list: ask the next page and append it (deduped)
@@ -582,6 +609,11 @@ static void wiresx_key(int k)
 }
 static int wiresx_back(void)
 {
+	if (wx_view == 2) {			// in name entry: Back deletes a letter, then leaves to the node page when empty
+		int n = (int)strlen(wx_find);
+		if (n) { wx_find[n - 1] = 0; wp_tap_reset(); wiresx_draw(0); return 1; }
+		wx_view = 0; wiresx_draw(1); return 1;
+	}
 	if (wx_view) { wx_view = 0; wiresx_draw(1); return 1; }
 	if (!wx_n) return 0;
 	wx_n--; wx_room_in /= 10; wiresx_draw(0); return 1;
