@@ -244,6 +244,8 @@ int main(void)
 	check("rooms from 21: \"01021\"", !memcmp(cmd + 5, "01021", 5) && req_valid());
 	request(5, 1, "fcs");
 	check("search FCS: two frames, \"11001\" and the name in capitals in 16", cmd_fn == 2 && cmd[2] == 0x66 && !memcmp(cmd + 5, "11001FCS             ", 21) && req_valid());
+	request(5, 21, "repeat");
+	check("name search: a search like FCS -- \"11021\" + the typed name in capitals, from page 21", cmd[2] == 0x66 && !memcmp(cmd + 5, "11021REPEAT          ", 21) && req_valid());
 	request(2, 12345, 0);
 	check("connect 12345 as before", cmd_fn == 1 && cmd[2] == 0x23 && !memcmp(cmd + 5, "12345", 5) && req_valid());
 	{ uint8_t u[60]; check("rooms from 0 or 1000: refused", !ysftx_wx_req(4, 0, 0, 1, u) && !ysftx_wx_req(4, 1000, 0, 1, u)); }
