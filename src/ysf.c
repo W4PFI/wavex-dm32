@@ -239,8 +239,9 @@ static void wx_reply(const uint8_t *d, int len)		// DX / connect-disconnect stat
 	// populated, so a 0x00 there means a partly decoded reply -- reject rather than publish a false status. (Fields past 35
 	// are left 0x00 by some repeaters when not linked, so they are excluded; a partial reply also fails the linked test.)
 	for (int i = 5 + o; i <= 35 + o; i++) if (d[i] == 0) return;
-	int end = len - 2;
+	int end = -1;
 	for (int e = len - 2; e >= 36 + o; e--) { uint8_t s = 0; for (int i = 0; i <= e; i++) s += d[i]; if (d[e] == 3 && s == d[e + 1]) { end = e; break; } }
+	if (end < 36 + o) return;	// no valid ETX + checksum found: a corrupted reply -- do not overwrite the shown status
 	ysf.wx_cmd = (d[2] == 0x51 || d[2] == 0x52) ? 1 : 2;
 	if (!wx_id(d + 5 + o, &ysf.wx_node_id)) ysf.wx_node_id = 0;	// a non-numeric node id (openSPOT): 0, and the UI shows the name
 	wx_text(ysf.wx_node, d + 10 + o, 10);

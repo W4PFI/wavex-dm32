@@ -293,6 +293,10 @@ int main(void)
 	memset(&ysf, 0, sizeof ysf);
 	send_reply(reply_dx(0x41, 0x25, 0, 0), 0);
 	check("openSPOT (byte 4 = 0x25, non-numeric id): accepted, id 0, node name shown", ysf.wx_node_id == 0 && !strcmp(ysf.wx_node, "WAVEXNODE") && ysf.wx_status == 2);
+	memset(&ysf, 0, sizeof ysf);
+	{ int n = reply_dx(0x41, 0x26, 1, 1); rep[n - 1] ^= 0xFF;	// a valid gateway status reply, then corrupt ONLY its checksum
+	  send_reply(n, 0); }
+	check("a status reply with a bad checksum is rejected (nothing published)", ysf.wx_seq == 0 && ysf.wx_status == 0 && ysf.wx_room == 0 && ysf.wx_node_id == 0);
 	L.n = 0; L.done = 0; ysf_wx_list = &L; memset(&ysf, 0, sizeof ysf);
 	send_reply(reply_list_rep(), 0);
 	check("repeater list (byte 4 != 0x26): triggers and reads both rooms", L.n == 2 && L.total == 2 && L.done == 1);
