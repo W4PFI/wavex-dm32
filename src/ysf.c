@@ -22,6 +22,7 @@
 #include "ysf_gps.h"
 
 ysf_state_t ysf;
+
 static const int8_t sync[20] = { -3, 3, 3, 1, 3, -3, 1, 3, -3, 1, -1, 3, 3, -1, 1, -3, 3, 1, -3, 3 };	// D471C9634D
 static uint8_t dibit(int8_t s) { return s == 3 ? 1 : s == 1 ? 0 : s == -1 ? 2 : 3; }
 static int gb(const uint8_t *p, unsigned i) { return (p[i >> 3] >> (7 - (i & 7))) & 1; }
@@ -226,19 +227,30 @@ static void frame(const int8_t *s, int n)
 static uint8_t wx_buf[260]; static int wx_next, wx_count;
 static int wx_id(const uint8_t *in, uint32_t *o) { uint32_t v = 0; for (int i = 0; i < 5; i++) { if (in[i] < '0' || in[i] > '9') return 0; v = v * 10 + (uint32_t)(in[i] - '0'); } *o = v; return 1; }
 static void wx_text(char *o, const uint8_t *in, int n) { while (n && in[n - 1] == ' ') n--; for (int i = 0; i < n; i++) o[i] = in[i] >= ' ' && in[i] <= '~' ? (char)in[i] : '?'; o[n] = 0; }
-static void wx_reply(const uint8_t *d, int len)
+static void wx_reply(const uint8_t *d, int len)		// DX / connect-disconnect status: this node and the room it is linked to
 {
-	int end = len - 2;
-	for (; end >= 36; end--) {
-		uint8_t s = 0; for (int i = 0; i <= end; i++) s += d[i];
-		if (d[end] == 3 && s == d[end + 1]) break;
-	}
-	if (end < 36 || d[1] != 0x5D || d[3] != 0x5F || d[4] != 0x26 || (d[2] != 0x51 && d[2] != 0x41) || d[35] < '0' || d[35] > '3') return;
-	if (!wx_id(d + 5, &ysf.wx_node_id)) return;
-	ysf.wx_cmd = d[2] == 0x51 ? 1 : 2; ysf.wx_status = (uint8_t)(d[35] - '0');
-	wx_text(ysf.wx_node, d + 10, 10);
+	// Response code at byte 2: a software gateway sends 0x51 (DX) / 0x41 (connect status); a hardware repeater answers with
+	// the code + 1 and marks itself with id byte 0x29 at byte 4 (DX 0x52, status 0x42), prepending an 18-byte block before
+	// the node id. Every field is then read through that offset. The room-list reply (code 0x46) is handled by wl_frame.
+	if (d[1] != 0x5D || d[3] != 0x5F || (d[2] != 0x51 && d[2] != 0x52 && d[2] != 0x41 && d[2] != 0x42)) return;
+	int o = (d[4] == 0x29) ? 18 : 0;
+	if (len < 36 + o) return;
+	// A dropped frame leaves 0x00 holes in the reassembled reply; the id, name and status byte (through 35) are always
+	// populated, so a 0x00 there means a partly decoded reply -- reject rather than publish a false status. (Fields past 35
+	// are left 0x00 by some repeaters when not linked, so they are excluded; a partial reply also fails the linked test.)
+	for (int i = 5 + o; i <= 35 + o; i++) if (d[i] == 0) return;
+	int end = -1;
+	for (int e = len - 2; e >= 36 + o; e--) { uint8_t s = 0; for (int i = 0; i <= e; i++) s += d[i]; if (d[e] == 3 && s == d[e + 1]) { end = e; break; } }
+	if (end < 36 + o) return;	// no valid ETX + checksum found: a corrupted reply -- do not overwrite the shown status
+	ysf.wx_cmd = (d[2] == 0x51 || d[2] == 0x52) ? 1 : 2;
+	if (!wx_id(d + 5 + o, &ysf.wx_node_id)) ysf.wx_node_id = 0;	// a non-numeric node id (openSPOT): 0, and the UI shows the name
+	wx_text(ysf.wx_node, d + 10 + o, 10);
 	ysf.wx_room = 0; ysf.wx_name[0] = 0;
-	if (ysf.wx_status == 3 && end >= 57 && wx_id(d + 36, &ysf.wx_room)) wx_text(ysf.wx_name, d + 41, 16);
+	// Linked when the linked-room name field (byte 41) is printable: nodes fill it only when linked, and the status byte at
+	// 35 is not reliable across all nodes. The reflector number at 36 may be non-numeric (left 0 then).
+	int linked = end >= 57 + o && d[41 + o] > ' ' && d[41 + o] <= '~';
+	if (linked) { ysf.wx_status = 3; wx_id(d + 36 + o, &ysf.wx_room); wx_text(ysf.wx_name, d + 41 + o, 16); }
+	else ysf.wx_status = (d[35 + o] >= '0' && d[35 + o] <= '3') ? (uint8_t)(d[35 + o] - '0') : 2;
 	ysf.wx_seq++;
 }
 // EA7JRS (Copyright (C) 2026 Manuel - EA7JRS): the rooms' list, "5D 46 5F 26" (YSFGateway's sendAllReply and
@@ -252,10 +264,19 @@ static void wl_end(int how) { if (wl_on && ysf_wx_list) { ysf_wx_list->done = (u
 static void wl_room(ysf_wx_list_t *L)
 {
 	const uint8_t *e = L->raw;
-	uint32_t id;
-	if ((e[0] != '5' && e[0] != '1') || !wx_id(e + 1, &id) || L->n >= 20) return;
+	// Each record opens with a category digit: gateways use '5'/'1', a hardware repeater also '3' for a node, etc. Accept any
+	// digit. The 5-char id follows; keep it as TEXT -- gateways use a numeric room number, but openSPOT and cross-mode nodes
+	// use non-numeric ids (e.g. "***P0") that must be kept verbatim to list them and to connect by echoing the exact id.
+	if (e[0] < '0' || e[0] > '9' || L->n >= (int)(sizeof L->r / sizeof L->r[0])) return;
+	char id[6];
+	for (int i = 0; i < 5; i++) { if (e[1 + i] < ' ' || e[1 + i] > '~') return; id[i] = (char)e[1 + i]; }	// a non-printable id byte: a half-decoded record
+	id[5] = 0;
+	// Skip a room already held: a node may resend a page (openSPOT ignores the start index), and a multi-list node (WPSD)
+	// can repeat an entry across its room and module lists; dedup keeps the browsed list from growing with repeats.
+	for (int j = 0; j < L->n; j++) { int same = 1; for (int i = 0; i < 6; i++) if (L->r[j].id[i] != id[i]) { same = 0; break; } if (same) return; }
 	ysf_wx_room_t *r = &L->r[L->n];
-	r->id = id; wx_text(r->name, e + 6, 16); wx_text(r->desc, e + 35, 14);
+	for (int i = 0; i < 6; i++) r->id[i] = id[i];
+	wx_text(r->name, e + 6, 16); wx_text(r->desc, e + 35, 14);
 	r->users = 0; for (int i = 22; i < 25; i++) if (e[i] >= '0' && e[i] <= '9') r->users = (uint8_t)(r->users * 10 + e[i] - '0');
 	L->n++; L->seq++;
 }
@@ -266,7 +287,10 @@ static void wl_bytes(const uint8_t *d, int n)
 		uint8_t b = d[i];
 		if (!L || wl_pos > 1100) { wl_end(2); return; }
 		if (wl_etx) { wl_end(b == wl_sum ? 1 : 2); return; }
-		if (wl_pos < 29) { if (wl_pos >= 25 && wl_pos <= 27) L->total = (uint16_t)(L->total * 10 + (b >= '0' && b <= '9' ? b - '0' : 0)); }
+		if (wl_pos < 29) {
+			if (wl_pos >= 25 && wl_pos <= 27) L->total = (uint16_t)(L->total * 10 + (b >= '0' && b <= '9' ? b - '0' : 0));
+			else if (wl_pos == 28 && b != 0x0D) { wl_end(2); return; }	// the header ends with a CR at byte 28; otherwise the reply is garbled
+		}
 		else {
 			int at = (wl_pos - 29) % 50;
 			if (at == 0 && b == 3) wl_etx = 1;
@@ -279,8 +303,13 @@ static void wl_frame(int ok1, int ok2, const uint8_t *d1, const uint8_t *d2)
 {
 	if (ysf.fn == 1 && ysf.bn == 0) {
 		wl_on = 0;
-		if (!ok2 || !ysf_wx_list || d2[1] != 0x5D || d2[2] != 0x46 || d2[3] != 0x5F || d2[4] != 0x26) return;
-		ysf_wx_list->n = 0; ysf_wx_list->total = 0; ysf_wx_list->done = 0; ysf_wx_list->seq++;
+		// "5D 46 5F" marks a room-list / search reply. Byte 4 is an implementation-specific id (0x26 software gateway, other
+		// values on a hardware repeater), so it is not gated on here; the header CR at byte 28 and the trailing checksum validate.
+		if (!ok2 || !ysf_wx_list || d2[1] != 0x5D || d2[2] != 0x46 || d2[3] != 0x5F) return;
+		// Do NOT clear the list here: a node (e.g. WPSD) answers one request with several ALL replies -- the YSF rooms, then
+		// the XLX reflector's modules -- and each must be appended to the last, not overwrite it. A fresh browse clears the
+		// list in the UI (wiresx_ask, first page). done returns to 0 while a burst is arriving; records are deduped in wl_room.
+		ysf_wx_list->done = 0; ysf_wx_list->seq++;
 		wl_on = 1; wl_pos = 0; wl_sum = 0; wl_etx = 0; wl_bn = 0;
 	} else if (!wl_on) return;
 	else if (ysf.bn != wl_bn || ysf.fn != wl_fn || !ok2 || (ysf.fn > 1 && !ok1)) { wl_end(2); return; }

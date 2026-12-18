@@ -1922,6 +1922,22 @@ int radio_ysf_wx(int cmd, uint32_t room, const char *name)	// (EA7JRS: 4 the nod
 	txing = 1; tx_ms = 0; rv.tx = 1; rv.rx = 0; changed = 1;
 	return 1;
 }
+int radio_ysf_wx_id(const char *id)	// connect to a browsed room by its exact ID (numeric or a node code like "***P0")
+{
+	static uint8_t serial;
+	if (txing) { why = "Busy transmitting"; return 0; }
+	if (digital_now() != 6) { why = "WIRES-X needs a YSF channel"; return 0; }
+	if (!saved.call[0]) { why = "Set your callsign (APRS app)"; return 0; }
+	uint8_t unit[20]; ysftx_wx_connect_id(id, ++serial, unit);
+	ysftx_cfg_t c; memset(&c, 0, sizeof c);
+	for (int i = 0; i < 10 && saved.call[i]; i++) c.call[i] = saved.call[i];
+	c.dgid = (uint8_t)radio_dgid_cmd();	// (00 on a channel with its own DG-ID: YSFGateway)
+	ysftx_wx(&c, unit, 20);
+	if (!phy_tx_begin(radio_tx_hz(), power_now(), 2700, 0x5F, ysftx_chunk, ysftx_pcm)) { why = rf_tx_why(radio_tx_hz(), 1); tune(); return 0; }
+	nx_tx = 4;				// the burst only: it ends by itself
+	txing = 1; tx_ms = 0; rv.tx = 1; rv.rx = 0; changed = 1;
+	return 1;
+}
 void radio_set_c4fm_gps(int on) { c4fm_gps = on != 0; }
 // EA7JRS (Copyright (C) 2026 Manuel - EA7JRS, PR #120): DTMF keys to YSFGateway on a YSF channel, as a Yaesu radio
 // sends them in DN: "A" and three digits links an FCS room (A290: FCS00290), "#" and five a room by its ID, "#" alone

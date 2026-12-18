@@ -131,6 +131,51 @@ static void send_reply(int length, int lose)	// createReply; lose: the frame (co
 	ysftx_test_block(0, 0);
 }
 
+// ---- 2b. DX / connect-status replies (wx_reply), gateway and hardware repeater / openSPOT ----
+// A software gateway sends "5D 51/41 5F 26"; a hardware repeater answers with the code + 1 and id byte 0x29 at byte 4
+// (DX 0x52, status 0x42) and an 18-byte block before the node id. openSPOT uses other byte-4 ids and non-numeric node ids.
+static int reply_dx(int code, int marker, int linked, int numeric)
+{
+	memset(rep, ' ', sizeof rep);
+	int o = (marker == 0x29) ? 18 : 0;		// a hardware repeater (id 0x29) prepends 18 bytes before the node id
+	rep[0] = 1; rep[1] = 0x5D; rep[2] = (uint8_t)code; rep[3] = 0x5F; rep[4] = (uint8_t)marker;
+	memcpy(rep + 5 + o, numeric ? "54321" : "SPOT1", 5); memcpy(rep + 10 + o, "WAVEXNODE ", 10);
+	rep[35 + o] = linked ? '3' : '2';
+	if (linked) { memcpy(rep + 36 + o, "12345", 5); memcpy(rep + 41 + o, "AMERICA LINK    ", 16); }
+	int end = 57 + o; rep[end] = 3;
+	uint8_t s = 0; for (int i = 0; i <= end; i++) s += rep[i]; rep[end + 1] = (uint8_t)s;
+	return end + 2;
+}
+// a hardware repeater's room list: byte 4 is not the gateway's 0x26, and one record is a node (category '3', not '5'/'1')
+static int reply_list_rep(void)
+{
+	memset(rep, 0, sizeof rep);
+	rep[0] = 3; rep[1] = 0x5D; rep[2] = 0x46; rep[3] = 0x5F; rep[4] = 0x04;	// 0x04: a repeater byte 4, not the gateway's 0x26
+	memcpy(rep + 5, "21", 2); memcpy(rep + 7, "54321WAVEXNODE ", 15);
+	memcpy(rep + 22, "002002", 6); rep[28] = 0x0D;				// a page of 2, a grand total of 2
+	int off = 29;
+	memset(rep + off, ' ', 50); rep[off] = '5'; memcpy(rep + off + 1, "10001", 5); memcpy(rep + off + 6, "ROOM ONE        ", 16); memcpy(rep + off + 22, "007", 3); memcpy(rep + off + 35, "DESC ONE      ", 14); rep[off + 49] = 0x0D; off += 50;
+	memset(rep + off, ' ', 50); rep[off] = '3'; memcpy(rep + off + 1, "20002", 5); memcpy(rep + off + 6, "NODE TWO        ", 16); memcpy(rep + off + 22, "000", 3); memcpy(rep + off + 35, "DESC TWO      ", 14); rep[off + 49] = 0x0D; off += 50;
+	for (int i = 0; off + i < 1029; i++) rep[off + i] = (i % 50 == 49 && i) ? 0x0D : 0x20;
+	off = 1029; rep[off] = 3; uint8_t s = 0; for (int i = 0; i <= off; i++) s += rep[i]; rep[off + 1] = (uint8_t)s;
+	return off + 2;
+}
+// an openSPOT room list (from a real capture): node "openSPOT4", total clamped to 999, records whose ids are NON-numeric
+// ("***P0", "***P1") -- these must be kept as text, not dropped for failing a 5-digit test
+static int reply_list_spot(void)
+{
+	memset(rep, 0, sizeof rep);
+	rep[0] = 0x0D; rep[1] = 0x5D; rep[2] = 0x46; rep[3] = 0x5F; rep[4] = 0x26;
+	memcpy(rep + 5, "20", 2); memcpy(rep + 7, "bae5fopenSPOT4 ", 15);
+	memcpy(rep + 22, "020999", 6); rep[28] = 0x0D;				// a page of 20, grand total clamped to 999
+	int off = 29;
+	memset(rep + off, ' ', 50); rep[off] = '5'; memcpy(rep + off + 1, "***P0", 5); memcpy(rep + off + 6, "P1 W4PFI        ", 16); memcpy(rep + off + 22, "000", 3); memcpy(rep + off + 35, "              ", 14); rep[off + 49] = 0x0D; off += 50;
+	memset(rep + off, ' ', 50); rep[off] = '5'; memcpy(rep + off + 1, "***P1", 5); memcpy(rep + off + 6, "P2 TGIF - ID31  ", 16); memcpy(rep + off + 22, "000", 3); memcpy(rep + off + 35, "              ", 14); rep[off + 49] = 0x0D; off += 50;
+	for (int i = 0; off + i < 1029; i++) rep[off + i] = (i % 50 == 49 && i) ? 0x0D : 0x20;
+	off = 1029; rep[off] = 3; uint8_t s = 0; for (int i = 0; i <= off; i++) s += rep[i]; rep[off + 1] = (uint8_t)s;
+	return off + 2;
+}
+
 // ---- 3. YSFGateway's DN DTMF decoder (DTMF.cpp) ----
 static const uint8_t M[] = { 0xCC, 0xCC, 0xDD, 0xDD, 0xEE, 0xEE, 0xFF, 0xFF, 0xEE, 0xEE, 0xDD, 0x99, 0x98 };
 static const uint8_t SG[] = { 0x08, 0x80, 0xC9, 0x10, 0x26, 0xA0, 0xE3, 0x31, 0xE2, 0xE6, 0xD5, 0x08, 0x88 };
@@ -206,19 +251,61 @@ int main(void)
 	// 2. replies
 	static ysf_wx_list_t L; ysf_wx_list = &L;
 	memset(&ysf, 0, sizeof ysf);
+	// The parser now APPENDS replies (a node can send several lists to one request); the UI clears the list on a fresh
+	// browse, so each fresh-browse test zeroes it here first.
+	L.n = L.total = L.done = 0;
 	send_reply(reply_list(0, 20, 412, 0), 0);
 	check("all rooms: 20 read, total 412, complete", L.n == 20 && L.total == 412 && L.done == 1);
-	check("  the first: 00010 FCS00100, 4 users, its description", L.r[0].id == 10 && !strcmp(L.r[0].name, "FCS00100") && L.r[0].users == 4 && !strcmp(L.r[0].desc, "ROOM DESC"));
-	check("  the last, from the fourth block: 00029 FCS00119", L.r[19].id == 29 && !strcmp(L.r[19].name, "FCS00119"));
+	check("  the first: 00010 FCS00100, 4 users, its description", !strcmp(L.r[0].id, "00010") && !strcmp(L.r[0].name, "FCS00100") && L.r[0].users == 4 && !strcmp(L.r[0].desc, "ROOM DESC"));
+	check("  the last, from the fourth block: 00029 FCS00119", !strcmp(L.r[19].id, "00029") && !strcmp(L.r[19].name, "FCS00119"));
+	L.n = L.total = L.done = 0;
 	send_reply(reply_list(1, 7, 7, 0), 0);
-	check("a search: 7 of 7, complete", L.n == 7 && L.total == 7 && L.done == 1 && L.r[6].id == 16);
+	check("a search: 7 of 7, complete", L.n == 7 && L.total == 7 && L.done == 1 && !strcmp(L.r[6].id, "00016"));
+	L.n = L.total = L.done = 0;
 	send_reply(reply_list(1, 0, 0, 0), 0);
 	check("a search that finds none: complete, empty", L.n == 0 && L.total == 0 && L.done == 1);
+	L.n = L.total = L.done = 0;
 	send_reply(reply_list(0, 20, 412, 20), 14);
-	check("a frame lost in the second block: cut short, the rooms before it kept", L.done == 2 && L.n > 0 && L.n < 20 && L.r[0].id == 30);
-	ysf_wx_list = 0;
+	check("a frame lost in the second block: cut short, the rooms before it kept", L.done == 2 && L.n > 0 && L.n < 20 && !strcmp(L.r[0].id, "00030"));
+	// WPSD answers one request with two lists (the YSF rooms, then the XLX modules): the parser appends across replies.
+	L.n = L.total = L.done = 0;
+	send_reply(reply_list(0, 10, 412, 0), 0);		// burst 1: 10 rooms (00010..00019)
+	check("WPSD burst 1: 10 rooms", L.n == 10 && !strcmp(L.r[0].id, "00010"));
+	send_reply(reply_list_rep(), 0);			// burst 2 (NO reset): 2 more rooms (10001, 20002) accumulate
+	check("WPSD burst 2 accumulates, does not overwrite", L.n == 12 && !strcmp(L.r[0].id, "00010") && !strcmp(L.r[11].id, "20002"));
+	send_reply(reply_list_rep(), 0);			// the same burst again: deduped, no growth
+	check("a resent list is deduped (no growth)", L.n == 12);
+	L.n = L.total = L.done = 0; ysf_wx_list = 0;
 	send_reply(reply_list(0, 20, 412, 0), 0);
-	check("no list wanted: nothing read", L.n < 20 && L.done == 2);
+	check("no list wanted: nothing read", L.n == 0);
+	ysf_wx_list = &L;
+
+	// 2b. DX / connect-status replies
+	memset(&ysf, 0, sizeof ysf);
+	send_reply(reply_dx(0x41, 0x26, 1, 1), 0);
+	check("status gateway, linked: node 54321, room 12345 AMERICA LINK", ysf.wx_node_id == 54321 && ysf.wx_status == 3 && ysf.wx_room == 12345 && !strcmp(ysf.wx_name, "AMERICA LINK") && ysf.wx_cmd == 2);
+	memset(&ysf, 0, sizeof ysf);
+	send_reply(reply_dx(0x52, 0x29, 1, 1), 0);
+	check("DX hardware repeater (0x52, id 0x29, +18B prefix): same fields through the offset, cmd DX", ysf.wx_node_id == 54321 && ysf.wx_status == 3 && ysf.wx_room == 12345 && !strcmp(ysf.wx_name, "AMERICA LINK") && ysf.wx_cmd == 1);
+	memset(&ysf, 0, sizeof ysf);
+	send_reply(reply_dx(0x42, 0x29, 0, 1), 0);
+	check("status hardware repeater (0x42): not linked, status from byte 35", ysf.wx_node_id == 54321 && ysf.wx_status == 2 && ysf.wx_cmd == 2);
+	memset(&ysf, 0, sizeof ysf);
+	send_reply(reply_dx(0x41, 0x25, 0, 0), 0);
+	check("openSPOT (byte 4 = 0x25, non-numeric id): accepted, id 0, node name shown", ysf.wx_node_id == 0 && !strcmp(ysf.wx_node, "WAVEXNODE") && ysf.wx_status == 2);
+	memset(&ysf, 0, sizeof ysf);
+	{ int n = reply_dx(0x41, 0x26, 1, 1); rep[n - 1] ^= 0xFF;	// a valid gateway status reply, then corrupt ONLY its checksum
+	  send_reply(n, 0); }
+	check("a status reply with a bad checksum is rejected (nothing published)", ysf.wx_seq == 0 && ysf.wx_status == 0 && ysf.wx_room == 0 && ysf.wx_node_id == 0);
+	L.n = 0; L.done = 0; ysf_wx_list = &L; memset(&ysf, 0, sizeof ysf);
+	send_reply(reply_list_rep(), 0);
+	check("repeater list (byte 4 != 0x26): triggers and reads both rooms", L.n == 2 && L.total == 2 && L.done == 1);
+	check("  the category-'3' node record is kept too (room 10001, node 20002)", !strcmp(L.r[0].id, "10001") && !strcmp(L.r[1].id, "20002"));
+	L.n = 0; L.done = 0; ysf_wx_list = &L; memset(&ysf, 0, sizeof ysf);
+	send_reply(reply_list_spot(), 0);
+	check("openSPOT list: non-numeric ids kept as text (***P0 'P1 W4PFI', ***P1 'P2 TGIF - ID31')", L.n == 2 && !strcmp(L.r[0].id, "***P0") && !strcmp(L.r[0].name, "P1 W4PFI") && !strcmp(L.r[1].id, "***P1") && !strcmp(L.r[1].name, "P2 TGIF - ID31"));
+	{ uint8_t u[20]; ysftx_wx_connect_id("***P0", 7, u);	// connect echoes the exact id at byte 5
+	  check("connect by exact id: 5D 23 5F then \"***P0\", ETX + sum", u[1] == 0x5D && u[2] == 0x23 && u[3] == 0x5F && !memcmp(u + 5, "***P0", 5) && u[10] == 3); }
 
 	// 3. DTMF
 	check("A290: YSFGateway reads \"A290\" (FCS00290)", !strcmp(dtmf_heard("A290"), "A290"));
