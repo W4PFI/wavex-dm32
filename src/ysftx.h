@@ -12,6 +12,7 @@ void ysftx_stop(void);
 int ysftx_chunk(uint8_t out[36]);
 void ysftx_wx(const ysftx_cfg_t *c, const uint8_t *unit, int len);	// a WIRES-X request of 20 or 60 bytes (then ysftx_chunk to its end)
 int ysftx_wx_unit(int cmd, uint32_t room, uint8_t serial, uint8_t out[20]);	// 1 search, 2 connect to room, 3 disconnect
+int ysftx_wx_connect_id(const char *id, uint8_t serial, uint8_t out[20]);	// connect to a browsed entry by its exact 5-char ID
 // EA7JRS: also 4 the node's rooms from number arg, 5 rooms with name in theirs from number arg; the length to send (0 bad)
 int ysftx_wx_req(int cmd, uint32_t arg, const char *name, uint8_t serial, uint8_t out[60]);
 void ysftx_dtmf(const ysftx_cfg_t *c, const char *keys);	// EA7JRS: DTMF keys for YSFGateway, as a DN transmission (then as a talk)
