@@ -392,8 +392,9 @@ int main(int argc, char **argv)
 				if (ysf_wx_list) { ysf_wx_list_t *L = ysf_wx_list; L->n = 0; L->total = (uint16_t)tot;
 					static const char *const nm[] = { "FCS00100", "FCS00290", "FCS00291", "FCS00330", "FCS00464", "FCS00500", "FCS00515" };
 					static const char *const ds[] = { "REPEATER", "ESPANA", "ANDALUCIA", "UK", "NETHERLANDS", "SCANDINAVIA", "PORTUGAL" };
-					for (int i = 0; i < n && i < 20; i++) { L->r[i].id = (uint32_t)(10 + i); snprintf(L->r[i].name, 17, "%s", nm[i % 7]); snprintf(L->r[i].desc, 15, "%s", ds[i % 7]); L->r[i].users = (uint8_t)(i * 3 % 7); }
-					L->n = (uint8_t)(n > 20 ? 20 : n); L->done = (uint8_t)(cut ? 2 : 1); L->seq++; }
+					int cap = (int)(sizeof L->r / sizeof L->r[0]);	// the list holds 50 now, not 20
+					for (int i = 0; i < n && i < cap; i++) { snprintf(L->r[i].id, sizeof L->r[i].id, "%05d", 10 + i); snprintf(L->r[i].name, 17, "%s", nm[i % 7]); snprintf(L->r[i].desc, 15, "%s", ds[i % 7]); L->r[i].users = (uint8_t)(i * 3 % 7); }	// id is text now
+					L->n = (uint8_t)(n > cap ? cap : n); L->done = (uint8_t)(cut ? 2 : 1); L->seq++; }
 				continue; }
 			if (!strcmp(t, "rdsdemo")) {	// EA7JRS: pictures: a station's RDS as rds.c takes it (pop, TP, RT+ artist / title)
 				int rds_group(uint16_t, uint16_t, uint16_t, uint16_t, uint16_t);
