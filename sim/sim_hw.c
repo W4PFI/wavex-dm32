@@ -363,6 +363,7 @@ void ui_refresh_sim(void) {}
 void port_nmea(char c) { (void)c; }
 void ysftx_wx(const ysftx_cfg_t *c, const uint8_t *u, int len) { (void)c; (void)u; (void)len; } int ysftx_wx_unit(int cmd, uint32_t r, uint8_t s, uint8_t o[20]) { (void)r; (void)s; (void)o; return cmd >= 1 && cmd <= 3; }
 int ysftx_wx_req(int cmd, uint32_t r, const char *n, uint8_t s, uint8_t o[60]) { (void)n; (void)s; (void)o; return cmd >= 1 && cmd <= 5 && !(cmd == 2 && r > 99999) ? 20 : 0; }
+int ysftx_wx_connect_id(const char *id, uint8_t s, uint8_t o[20]) { (void)s; (void)o; return id && id[0] ? 20 : 0; }
 void ysftx_dtmf(const ysftx_cfg_t *c, const char *k) { (void)c; (void)k; } int ysftx_dtmf_done(void) { return 1; }
 int net_up(void) { return 0; } uint32_t net_hits(void) { return 0; }
 void net_sstv_row(const uint16_t *px, int y0, int y1) { (void)px; (void)y0; (void)y1; }

@@ -217,6 +217,7 @@ int radio_mem_add(const char *name, uint32_t rx, uint32_t tx, uint16_t rxt, uint
 int radio_share_position(void);
 void radio_set_c4fm_gps(int on);	// EA7JRS: Share GPS: our position in C4FM transmissions too, as a Yaesu sends it, and (PR #113) in M17's LSF META, as OpenRTX does
 int radio_ysf_wx(int cmd, uint32_t room, const char *name);	// EA7JRS (PR #120): also 4 the node's rooms, 5 a search by name (room: the first)
+int radio_ysf_wx_id(const char *id);	// connect to a browsed room by its exact ID (numeric or a node code like "***P0")
 int radio_ysf_dtmf(const char *keys);	// EA7JRS (PR #120): DTMF keys to YSFGateway (A290: FCS00290; #: off)
 int radio_digital(void);			// the channel's digital mode: 0 FM, 1 DMR, 2 NXDN, 3 P25, 4 NXDN 9600, 5 dPMR, 6 YSF, 7 M17, 8 D-STAR
 int radio_rpt_state(void);		// 1.7: DMR through a repeater, transmitting: 1 waking it, 2 it answered; 0 direct / not

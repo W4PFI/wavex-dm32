@@ -488,16 +488,15 @@ static uint32_t wx_room_in; static int wx_n; static uint32_t wx_seen, wxl_seen;
 static int wx_view, wx_kind, wx_start, wx_wait_ms;	// view 1: the rooms; kind 4 all, 5 FCS; the first asked
 static void wxl_row(int i, char *a, char *b)
 {
-	const ysf_wx_room_t *r = &WXL->r[i];	// the name, and on the right its description (the room's ID: on connecting)
-	put_s(a, r->name);
-	int n = 0; if (strcmp(r->desc, r->name)) for (; n < 9 && r->desc[n]; n++) b[n] = r->desc[n];
-	b[n] = 0;
+	const ysf_wx_room_t *r = &WXL->r[i];	// the room name on the left, its ID (what a connect echoes back) on the right
+	put_s(a, r->name[0] ? r->name : r->id);
+	put_s(b, r->id);
 }
 static void wiresx_list_draw(void)
 {
 	ysf_wx_list_t *L = WXL;
-	char t[48], *p = put_s(t, wx_kind == 5 ? "FCS " : "Rooms ");	// (the title: "FCS 1-7/7", "Rooms 21-40/412")
-	if (L->n) { p = put_u(p, (uint32_t)wx_start, 1, ' '); *p++ = '-'; p = put_u(p, (uint32_t)(wx_start + L->n - 1), 1, ' '); p = put_s(p, "/"); put_u(p, L->total, 1, ' '); }
+	char t[48], *p = put_s(t, wx_kind == 5 ? "FCS " : "Rooms ");	// the count actually held (a node may send several lists,
+	if (L->n) put_u(p, L->n, 1, ' ');				// e.g. the rooms then the XLX modules; the node's own total is unreliable)
 	else put_s(p, wx_kind == 5 ? "rooms" : "of node");
 	list_set(L->n, lst_i < L->n ? lst_i : 0, wxl_row); lst_small = 1;
 	if (!L->n) {
@@ -506,9 +505,8 @@ static void wiresx_list_draw(void)
 		empty_card(IC_RADIO, C_BLUE, l1, L->done == 2 || wx_wait_ms >= 20000 ? "P1 / P2: ask again" : "A YSFGateway node answers");
 		gfx_text_c(&f_tiny, SAFE_W / 2, LIST_Y + LROWS * LROW_H + 8, "Back: the node", C_DIM, C_BG);
 	} else {
-		char h[48]; p = put_s(h, L->done == 2 ? "Cut short  OK: connect  P1 P2: again" : "OK: connect");
-		if (L->done != 2 && wx_start > 1) p = put_s(p, "   P1: back");
-		if (L->done != 2 && wx_start + L->n <= L->total) put_s(p, "   P2: next 20");
+		char h[48]; p = put_s(h, L->done == 2 ? "Cut short  OK: connect  P1: again" : "OK: connect");
+		if (L->done != 2 && L->n < (int)(sizeof WXL->r / sizeof WXL->r[0])) put_s(p, "   P2: more");	// room for another page
 		list_draw(t, h);
 	}
 	wxl_seen = L->seq;
@@ -544,22 +542,24 @@ static void wiresx_ask(int kind, int start)
 {
 	if (start < 1) start = 1;
 	if (!radio_ysf_wx(kind, (uint32_t)start, kind == 5 ? "FCS" : 0)) { toast(radio_tx_why()); return; }
-	WXL->n = 0; WXL->done = 0; WXL->seq++;
+	if (start <= 1) { WXL->n = 0; WXL->total = 0; }	// a fresh browse clears the list; a "more" page appends to it (deduped)
+	WXL->done = 0; WXL->seq++;
 	wx_kind = kind; wx_start = start; wx_wait_ms = 0; wx_view = 1; lst_i = 0;
 	wiresx_draw(1);
 }
-static void wiresx_connect(uint32_t room)
+static void wiresx_connect(const char *id)	// connect to a browsed room, echoing its exact ID (numeric or a node code like "***P0")
 {
-	if (!radio_ysf_wx(2, room, 0)) { toast(radio_tx_why()); return; }
-	char t[32]; put_u(put_s(t, "Connecting to "), room, 5, '0'); toast(t);
+	if (!radio_ysf_wx_id(id)) { toast(radio_tx_why()); return; }
+	char t[32]; put_s(put_s(t, "Connecting to "), id); toast(t);
+	wx_view = 0; lst_i = 0; wiresx_draw(1);		// back to the node page to watch the status go Not linked -> Linked
 }
 static void wiresx_key(int k)
 {
 	if (k == K_P1 || k == K_P2) {		// the rooms: P1 all, P2 FCS; in the list P1 back 20, P2 the next 20
 		if (!wx_view) { wiresx_ask(k == K_P1 ? 4 : 5, 1); return; }
-		int s = WXL->done == 2 || !WXL->n ? wx_start : k == K_P2 ? wx_start + 20 : wx_start - 20;
-		if (k == K_P2 && WXL->n && WXL->done != 2 && s > WXL->total) { toast("The last rooms"); return; }
-		wiresx_ask(wx_kind, s); return;
+		if (k == K_P1) { wiresx_ask(wx_kind, 1); return; }			// P1 in the list: start the browse over from the top
+		if (WXL->n >= (int)(sizeof WXL->r / sizeof WXL->r[0])) { toast("The list is full"); return; }
+		wiresx_ask(wx_kind, wx_start + 20); return;				// P2 in the list: ask the next page and append it (deduped)
 	}
 	if (wx_view) {
 		if (list_key(k)) { wiresx_list_draw(); return; }
