@@ -620,8 +620,10 @@ static int wiresx_back(void)
 }
 static void wiresx_tick(int ms)
 {
-	if (wx_view && !WXL->n && !WXL->done && wx_wait_ms < 20000 && (wx_wait_ms += ms) >= 20000) wiresx_draw(1);	// no answer
-	if (WXL->seq != wxl_seen && wx_view) wiresx_draw(1);
+	// Only the results view (1) follows the list: view 2 is name entry -- redrawing it on every list update would wipe the
+	// typed name and any toast. A stale reply still arriving while a name is typed is ignored here (it ends on the next ask).
+	if (wx_view == 1 && !WXL->n && !WXL->done && wx_wait_ms < 20000 && (wx_wait_ms += ms) >= 20000) wiresx_draw(1);	// no answer
+	if (WXL->seq != wxl_seen && wx_view == 1) wiresx_draw(1);
 	else if (ysf.wx_seq != wx_seen && !wx_view) wiresx_draw(0);
 }
 
