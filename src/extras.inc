@@ -496,7 +496,7 @@ static void wxl_row(int i, char *a, char *b)
 static void wiresx_list_draw(void)
 {
 	ysf_wx_list_t *L = WXL;
-	char t[48], *p = put_s(t, wx_finding ? "Find " : wx_kind == 5 ? "FCS " : "Rooms ");	// the count actually held (a node may
+	char t[48], *p = put_s(t, wx_finding ? "Found " : wx_kind == 5 ? "FCS " : "Rooms ");	// the count actually held (a node may
 	if (L->n) put_u(p, L->n, 1, ' ');				// send several lists, e.g. rooms then XLX modules; its own total is unreliable)
 	else put_s(p, wx_finding ? "no match" : wx_kind == 5 ? "rooms" : "of node");
 	list_set(L->n, lst_i < L->n ? lst_i : 0, wxl_row); lst_small = 1;
